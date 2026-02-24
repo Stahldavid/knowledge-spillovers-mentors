@@ -1,0 +1,3122 @@
+---
+title: 'The Industrial Mentor: Knowledge Spillovers Analysis'
+author: "David Stahl"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    number_sections: false
+    latex_engine: xelatex
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+---
+
+# Setup
+
+```{r setup, message=FALSE, warning=FALSE}
+# Load libraries (same as hw2.R)
+library(ggplot2)
+library(data.table)
+library(lfe)
+library(haven)
+library(fixest)
+library(tictoc)
+library(knitr)
+
+# Configuration
+VWH_PATH <- "VWH/"
+OUTPUT_PATH <- "output/"
+USE_SAMPLE <- FALSE  # Set to TRUE for testing (1% sample)
+SAMPLE_FRAC <- 0.01
+MIN_DAYS_DEST <- 60    # Robustness: any-link mentor arrival threshold
+USE_DICT_SCALE <- FALSE # TRUE to force x1000 per dictionary; FALSE uses diagnostics
+
+# LOW_MEMORY_MODE builds fy directly to save RAM
+LOW_MEMORY_MODE <- TRUE  # Build fy directly, skip full es_df materialization
+
+
+
+dir.create(OUTPUT_PATH, showWarnings = FALSE)
+set.seed(12345)
+
+```
+
+```{r output_paths_and_savers, include=FALSE, message=FALSE, warning=FALSE}
+# Output folders (figures / tables / rds)
+paths <- list(
+  out   = OUTPUT_PATH,
+  figs  = file.path(OUTPUT_PATH, "figures"),
+  tabs  = file.path(OUTPUT_PATH, "tables"),
+  rds   = file.path(OUTPUT_PATH, "rds")
+)
+
+for (d in unlist(paths)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Helpers: save ggplot
+save_png <- function(plot, filename, width = 9, height = 5.5, dpi = 300) {
+  if (is.null(plot)) return(invisible(FALSE))
+  out_path <- file.path(paths$figs, filename)
+  tryCatch({
+    ggplot2::ggsave(filename = out_path, plot = plot, width = width, height = height, dpi = dpi)
+    message("[figs] Saved: ", out_path)
+    invisible(TRUE)
+  }, error = function(e) {
+    message("[save_png] Failed: ", filename, " | ", conditionMessage(e))
+    invisible(FALSE)
+  })
+}
+
+# Helpers: save base-R plots (fixest::iplot etc.)
+save_base_png <- function(expr, filename, width = 10, height = 6, dpi = 300) {
+  out_path <- file.path(paths$figs, filename)
+  tryCatch({
+    grDevices::png(out_path, width = width * dpi, height = height * dpi, res = dpi)
+    op <- par(no.readonly = TRUE)
+    on.exit({ par(op); grDevices::dev.off() }, add = TRUE)
+    force(expr)
+    message("[figs] Saved: ", out_path)
+    invisible(TRUE)
+  }, error = function(e) {
+    message("[save_base_png] Failed: ", filename, " | ", conditionMessage(e))
+    invisible(FALSE)
+  })
+}
+
+# Helpers: save tables
+save_csv <- function(df, filename) {
+  out_path <- file.path(paths$tabs, filename)
+  tryCatch({
+    utils::write.csv(df, out_path, row.names = FALSE)
+    message("[tables] Saved: ", out_path)
+    invisible(TRUE)
+  }, error = function(e) {
+    message("[save_csv] Failed: ", filename, " | ", conditionMessage(e))
+    invisible(FALSE)
+  })
+}
+
+save_tex <- function(tex_string, filename) {
+  out_path <- file.path(paths$tabs, filename)
+  tryCatch({
+    writeLines(tex_string, out_path)
+    message("[tables] Saved: ", out_path)
+    invisible(TRUE)
+  }, error = function(e) {
+    message("[save_tex] Failed: ", filename, " | ", conditionMessage(e))
+    invisible(FALSE)
+  })
+}
+```
+
+# Stage 1: Data Loading and Preparation
+
+## Load Workers
+
+```{r load-workers, message=FALSE, warning=FALSE}
+tic("Loading workers...")
+filename <- paste0(VWH_PATH, "anagr.dta")
+workers <- read_dta(filename, col_select = c("cod_pgr", "sesso", "anno_n"))
+workers <- data.table(workers)
+colnames(workers) <- c("worker", "gender1", "birth_year")
+
+# Sample if testing
+if (USE_SAMPLE) {
+  workers <- workers[sample(nrow(workers), size = floor(SAMPLE_FRAC * nrow(workers))), ]
+}
+
+# Standardize IDs as character to avoid precision issues in merges
+workers[, worker := as.character(worker)]
+
+# Make gender numeric (drop if missing)
+workers[gender1 == "M", gender := 0]
+workers[gender1 == "F", gender := 1]
+workers[, gender1 := NULL]
+workers <- workers[!is.na(gender)]
+
+toc()
+```
+
+## Load Wages and Aggregate to Worker-Firm-Year
+
+```{r load-wages, message=FALSE, warning=FALSE}
+tic("Loading wages...")
+filename <- paste0(VWH_PATH, "contr.dta")
+
+# Load sett_r/mesi_r for fallback (gior_r → sett_r*7 → sett_u*7 → mesi_r*30.4)
+
+wages <- read_dta(filename, col_select = c("cod_pgr", "anno", "matr_az", "retrib03", "gior_r", "sett_r", "sett_u", "mesi_r"))
+wages <- data.table(wages)
+setnames(wages, c("cod_pgr", "anno", "matr_az", "retrib03", "gior_r", "sett_r", "sett_u", "mesi_r"),
+               c("worker", "year", "firm", "wage", "gior_r", "sett_r", "sett_u", "mesi_r"))
+
+# Standardize IDs as character to avoid precision issues
+wages[, worker := as.character(worker)]
+wages[, firm := as.character(firm)]
+
+if (USE_SAMPLE) {
+  wages <- wages[worker %chin% workers$worker]
+}
+
+toc()
+
+# NA rate diagnostic before filtering
+cat("\n--- NA Rate Diagnostic (CRITICAL) ---\n")
+cat("Share NA gior_r (days):", round(mean(is.na(wages$gior_r)), 4), "\n")
+cat("Share NA sett_r (paid weeks):", round(mean(is.na(wages$sett_r)), 4), "\n")
+cat("Share NA sett_u (working weeks):", round(mean(is.na(wages$sett_u)), 4), "\n")
+cat("Share NA mesi_r (months):", round(mean(is.na(wages$mesi_r)), 4), "\n")
+
+# Clean implausible values / sentinel codes before fallback
+invalid_gior <- !is.na(wages$gior_r) & (wages$gior_r < 0 | wages$gior_r > 366)
+invalid_sett_r <- !is.na(wages$sett_r) & (wages$sett_r < 0 | wages$sett_r > 53)
+invalid_sett_u <- !is.na(wages$sett_u) & (wages$sett_u < 0 | wages$sett_u > 53)
+invalid_mesi <- !is.na(wages$mesi_r) & (wages$mesi_r < 1 | wages$mesi_r > 13)
+
+cat("\n--- Cleaning Implausible Time Values ---\n")
+cat("Invalid gior_r set to NA:", format(sum(invalid_gior), big.mark=","), "\n")
+cat("Invalid sett_r set to NA:", format(sum(invalid_sett_r), big.mark=","), "\n")
+cat("Invalid sett_u set to NA:", format(sum(invalid_sett_u), big.mark=","), "\n")
+cat("Invalid mesi_r set to NA:", format(sum(invalid_mesi), big.mark=","), "\n")
+
+wages[invalid_gior, gior_r := NA_real_]
+wages[invalid_sett_r, sett_r := NA_real_]
+wages[invalid_sett_u, sett_u := NA_real_]
+wages[invalid_mesi, mesi_r := NA_real_]
+
+# Create days_eff with fallback (step-by-step to avoid large temporaries)
+tic("Creating days_eff with fallback (step-by-step)...")
+
+# Initialize columns
+wages[, days_eff := NA_real_]
+wages[, days_source_code := NA_integer_]
+
+# Step 1: gior_r (primary source)
+wages[!is.na(gior_r) & gior_r > 0, `:=`(days_eff = as.numeric(gior_r), days_source_code = 1L)]
+
+# Step 2: sett_r fallback (paid weeks)
+wages[is.na(days_eff) & !is.na(sett_r) & sett_r > 0, `:=`(days_eff = 7 * as.numeric(sett_r), days_source_code = 2L)]
+
+# Step 3: sett_u fallback (working weeks)
+wages[is.na(days_eff) & !is.na(sett_u) & sett_u > 0, `:=`(days_eff = 7 * as.numeric(sett_u), days_source_code = 3L)]
+
+# Step 4: mesi_r fallback (months)
+wages[is.na(days_eff) & !is.na(mesi_r) & mesi_r > 0, `:=`(days_eff = 30.4 * as.numeric(mesi_r), days_source_code = 4L)]
+
+cat("\n--- Days Effective Coverage ---\n")
+cat("Share with valid days_eff:", round(1 - mean(is.na(wages$days_eff)), 4), "\n")
+
+cat("\n--- Days Source Distribution ---\n")
+source_labels <- c("1" = "gior_r", "2" = "sett_r", "3" = "sett_u", "4" = "mesi_r")
+days_source_dist <- wages[, .N, by = days_source_code][order(-N)]
+days_source_dist[, pct := round(100 * N / sum(N), 1)]
+days_source_dist[, source := source_labels[as.character(days_source_code)]]
+print(days_source_dist[, .(source, N, pct)])
+
+cat("\nUsing gior_r:", format(sum(wages$days_source_code == 1L, na.rm = TRUE), big.mark=","), "\n")
+cat("Using sett_r fallback:", format(sum(wages$days_source_code == 2L, na.rm = TRUE), big.mark=","), "\n")
+cat("Using sett_u fallback:", format(sum(wages$days_source_code == 3L, na.rm = TRUE), big.mark=","), "\n")
+cat("Using mesi_r fallback:", format(sum(wages$days_source_code == 4L, na.rm = TRUE), big.mark=","), "\n")
+cat("Still NA:", format(sum(is.na(wages$days_eff)), big.mark=","), "\n")
+
+# Drop fallback columns to save RAM
+wages[, c("gior_r", "sett_r", "sett_u", "mesi_r", "days_source_code") := NULL]
+gc()
+
+toc()
+
+# Aggregate to worker-firm-year (keeping firms separate)
+tic("Aggregating to worker-firm-year...")
+
+# Keep all-NA groups as NA (avoid zero days)
+wf <- wages[, .(
+  wage_sum = sum(wage, na.rm = TRUE),
+  days_sum = if (all(is.na(days_eff))) NA_real_ else sum(days_eff, na.rm = TRUE)
+), by = .(worker, year, firm)]
+
+cat("\nWorker-firm-year observations:", format(nrow(wf), big.mark=","), "\n")
+cat("With valid days_sum:", format(sum(!is.na(wf$days_sum)), big.mark=","), "\n")
+cat("With NA days_sum:", format(sum(is.na(wf$days_sum)), big.mark=","), "\n")
+
+
+# Cap days at 366; apply only to non-NA to avoid pmin(NA)=366
+wf[!is.na(days_sum), days_sum := pmin(days_sum, 366)]
+
+
+# Compute firm_size from full wf panel (pre-main-firm selection)
+firm_year_size <- wf[wage_sum > 0,
+                     .(firm_size_real = uniqueN(worker)),
+                     by = .(firm, year)]
+
+cat("Firm-year size calculated from full panel (before main firm selection)\n")
+cat("Firm-years with size data:", format(nrow(firm_year_size), big.mark=","), "\n")
+
+# Freeze average firm size BEFORE any filtering (pre-AKM, pre-age filter)
+firm_avg_size_full <- firm_year_size[, .(avg_firm_size = mean(firm_size_real, na.rm = TRUE)), by = firm]
+saveRDS(firm_avg_size_full, file = paste0(OUTPUT_PATH, "firm_avg_size_full.rds"))
+
+cat("Firm-average size frozen from firm_year_size (pre-filters)\n")
+cat("Firms with avg size data:", format(nrow(firm_avg_size_full), big.mark=","), "\n")
+
+# Save a slim worker-firm-year panel for robustness (any-link mentor arrivals)
+wf_for_moves <- wf[, .(worker, year, firm, wage_sum, days_sum)]
+saveRDS(wf_for_moves, file = paste0(OUTPUT_PATH, "wf_for_moves.rds"))
+
+cat("Saved wf_for_moves for robustness (any-link arrivals)\n")
+
+# Order main firm-year by days_sum (NA last)
+wf[, has_days := !is.na(days_sum)]
+setorder(wf, worker, year, -has_days, -days_sum, firm)
+wf[, has_days := NULL]
+
+worker_year <- wf[, .SD[1], by = .(worker, year)]
+
+# Rename to expected column names
+setnames(worker_year, c("wage_sum", "days_sum"), c("total_wage", "total_days"))
+
+cat("After selecting main firm:", format(nrow(worker_year), big.mark=","), "\n")
+
+# Diagnostic: How many workers had multiple employers in a year?
+multi_employer <- wf[, .N, by = .(worker, year)][N > 1]
+
+cat("Worker-years with multiple employers:", format(nrow(multi_employer), big.mark=","),
+    "(", round(100 * nrow(multi_employer) / nrow(worker_year), 1), "%)\n")
+
+# Consolidate missing days report (wages -> wf -> main_firm)
+missing_report <- data.table(
+  stage = c("contracts", "wf", "main_firm"),
+  total = c(nrow(wages), nrow(wf), nrow(worker_year)),
+  na_days = c(sum(is.na(wages$days_eff)),
+              sum(is.na(wf$days_sum)),
+              sum(is.na(worker_year$total_days)))
+)
+missing_report[, pct_na := round(100 * na_days / total, 2)]
+
+cat("\n--- Missing Days Report (Consolidated) ---\n")
+print(missing_report)
+saveRDS(missing_report, paste0(OUTPUT_PATH, "missing_days_report.rds"))
+fwrite(missing_report, paste0(OUTPUT_PATH, "missing_days_report.csv"))
+
+rm(wages, wf, wf_for_moves, multi_employer)
+gc()
+toc()
+
+# Use data.table join by reference (avoid merge copies)
+tic("Joining workers and wages by reference...")
+
+# Start with worker_year as base
+df <- worker_year
+
+# Join workers info by reference (avoids copy)
+setkey(df, worker)
+setkey(workers, worker)
+df[workers, `:=`(gender = i.gender, birth_year = i.birth_year), on = "worker"]
+
+# Join real firm size by reference (calculated from full wf panel)
+setkey(df, firm, year)
+setkey(firm_year_size, firm, year)
+# Initialize column first to guarantee it exists even if join matches 0 rows
+df[, firm_size_real := NA_integer_]
+df[firm_year_size, firm_size_real := i.firm_size_real, on = c("firm", "year")]
+
+rm(workers, worker_year, firm_year_size)
+gc()
+n_with_size <- sum(!is.na(df$firm_size_real))
+cat("After join with workers:", format(nrow(df), big.mark=","), "\n")
+cat("Observations with firm_size_real:", format(n_with_size, big.mark=","), "\n")
+if (n_with_size == 0) {
+  warning("firm_size_real join matched 0 rows! Check firm/year key types.")
+}
+toc()
+```
+
+## Load Firms and Final Merge
+
+```{r load-firms, message=FALSE, warning=FALSE}
+tic("Loading firms...")
+filename <- paste0(VWH_PATH, "azien.dta")
+firms <- read_dta(filename, col_select = c("matr_az", "ateco81"))
+firms <- data.table(firms)
+colnames(firms) <- c("firm", "industry")
+
+# Standardize IDs as character to avoid precision issues
+firms[, firm := as.character(firm)]
+
+toc()
+
+# Use data.table join by reference (avoid merge copies)
+tic("Joining firms by reference...")
+setkey(df, firm)
+setkey(firms, firm)
+df[firms, industry := i.industry, on = "firm"]
+
+# Join coverage for industry
+na_industry <- sum(is.na(df$industry))
+cat("Industry missing after join:", format(na_industry, big.mark=","),
+    "(", round(100 * na_industry / nrow(df), 2), "%)\n")
+
+rm(firms)
+gc()
+toc()
+```
+
+## Classify Sector Complexity
+
+```{r sector-complexity, message=FALSE, warning=FALSE}
+# High complexity = ATECO81 divisions 2 (energy/mining) and 3 (manufacturing)
+
+tic("Classifying sector complexity...")
+
+# Extract first digit (division) from 3-digit ATECO81 code
+df[, ateco_division := floor(industry / 100)]
+
+# Define high-complexity: Manufacturing (3) and Energy/Mining (2)
+df[, high_complexity_sector := (ateco_division %in% c(2, 3))]
+
+toc()
+```
+
+## Create Variables and Filter
+
+```{r clean-data, message=FALSE, warning=FALSE}
+tic("Creating variables and filtering...")
+
+# Filter with !is.na(total_days) to avoid treating missing as zero
+
+# Age calculation
+df[, age := year - birth_year]
+
+# Filter on aggregated values
+cat("\nBefore filters:", format(nrow(df), big.mark=","), "\n")
+cat("  With NA total_days:", format(sum(is.na(df$total_days)), big.mark=","), "\n")
+
+df <- df[total_wage > 0 & !is.na(total_days) & total_days >= 1]
+cat("After wage/days filter:", format(nrow(df), big.mark=","), "\n")
+
+# Keep workers aged 25-64
+df <- df[age >= 25 & age <= 64]
+cat("After age filter (25-64):", format(nrow(df), big.mark=","), "\n")
+
+# Auto-detect wage scale (x1 vs x1000) using quantiles; use local vectors
+
+# Use local vectors for scale detection (not columns in df)
+dw_x1  <- df$total_wage / df$total_days
+dw_x1k <- dw_x1 * 1000
+
+q1  <- quantile(dw_x1,  c(0.5, 0.9, 0.99), na.rm = TRUE)
+q1k <- quantile(dw_x1k, c(0.5, 0.9, 0.99), na.rm = TRUE)
+
+cat("\n--- Wage Scale Auto-Detection ---\n")
+cat("Scale x1 (raw):    median =", round(q1[1], 2), ", p90 =", round(q1[2], 2), ", p99 =", round(q1[3], 2), "\n")
+cat("Scale x1000:       median =", round(q1k[1], 2), ", p90 =", round(q1k[2], 2), ", p99 =", round(q1k[3], 2), "\n")
+
+# Symmetric check: which scale has median in plausible range (20-300 EUR/day)?
+plaus_x1    <- (q1[1]  > 20 & q1[1]  < 300)
+plaus_x1000 <- (q1k[1] > 20 & q1k[1] < 300)
+
+if (USE_DICT_SCALE) {
+  use_1000 <- TRUE
+  cat("Using dictionary scale: retrib03 x1000 (baseline)\n")
+} else {
+  if (plaus_x1000 && !plaus_x1) {
+    use_1000 <- TRUE
+    cat("Selected scale: x1000 (retrib03 is in thousands of euros)\n")
+  } else if (plaus_x1 && !plaus_x1000) {
+    use_1000 <- FALSE
+    cat("Selected scale: x1 (retrib03 is already in euros)\n")
+  } else {
+    use_1000 <- (q1k[3] < q1[3])
+    cat("Both/neither scale plausible - fallback: choosing scale with lower p99\n")
+    cat("Selected scale:", ifelse(use_1000, "x1000", "x1"), "\n")
+  }
+}
+
+# Apply selected scale directly (only create final column, not temporaries)
+df[, daily_wage := if (use_1000) (total_wage * 1000) / total_days else total_wage / total_days]
+df[, lwage := log(daily_wage)]
+
+# Clean up local vectors
+rm(dw_x1, dw_x1k)
+gc()
+
+# Winsorize daily_wage by capping 0.5%/99.5% (preserve connectivity)
+
+lo <- quantile(df$daily_wage, 0.005, na.rm = TRUE)
+hi <- quantile(df$daily_wage, 0.995, na.rm = TRUE)
+
+cat("\n--- Wage Winsorization (Capping, Not Trimming) ---\n")
+cat("Capping daily_wage at [", round(lo, 2), ",", round(hi, 2), "]\n")
+cat("Observations below lo:", format(sum(df$daily_wage < lo), big.mark = ","), "\n")
+cat("Observations above hi:", format(sum(df$daily_wage > hi), big.mark = ","), "\n")
+
+# CAP values instead of dropping observations
+df[daily_wage < lo, daily_wage := lo]
+df[daily_wage > hi, daily_wage := hi]
+
+# Recalculate lwage after winsorization
+df[, lwage := log(daily_wage)]
+
+cat("All observations retained (values capped at percentiles)\n")
+
+# firm_size uses firm_size_real; also compute firm_size_main for comparison
+df[, firm_size_main := .N, by = .(firm, year)]
+
+# Rename for clarity: firm_size will be the REAL size (used for source firm classification)
+setnames(df, "firm_size_real", "firm_size")
+
+# Load or compute firm_avg_size_full
+firm_avg_size_path <- paste0(OUTPUT_PATH, "firm_avg_size_full.rds")
+if (!exists("firm_avg_size_full")) {
+  if (file.exists(firm_avg_size_path)) {
+    firm_avg_size_full <- readRDS(firm_avg_size_path)
+  } else {
+    firm_avg_size_full <- df[, .(avg_firm_size = mean(firm_size, na.rm = TRUE)), by = firm]
+  }
+}
+
+# Persist to disk for audit
+if (!file.exists(firm_avg_size_path)) {
+  saveRDS(firm_avg_size_full, file = firm_avg_size_path)
+}
+
+# Summary
+cat("\n--- Final Dataset Summary ---\n")
+cat("  Observations:", format(nrow(df), big.mark=","), "\n")
+cat("  Unique workers:", format(uniqueN(df$worker), big.mark=","), "\n")
+cat("  Unique firms:", format(uniqueN(df$firm), big.mark=","), "\n")
+cat("  Years:", min(df$year), "-", max(df$year), "\n")
+cat("  Mean log wage:", round(mean(df$lwage, na.rm=TRUE), 3), "\n")
+cat("  Mean firm size (real):", round(mean(df$firm_size, na.rm=TRUE), 1), "workers\n")
+
+# Save observation count for later reporting
+n_obs_after_cleaning <- nrow(df)
+
+toc()
+
+# Drop raw wage columns to save memory (but keep firm_size, industry, etc!)
+df[, c("total_wage", "total_days", "daily_wage") := NULL]
+```
+
+## Descriptive Statistics
+
+```{r descriptive-stats, message=FALSE, warning=FALSE}
+# Robustness: ensure df is a data.table and lwage exists
+setDT(df)
+stopifnot("lwage" %in% names(df))
+
+# Summary statistics
+summary_stats <- df[, .(
+  Mean = mean(lwage, na.rm = TRUE),
+  SD = sd(lwage, na.rm = TRUE),
+  Min = min(lwage, na.rm = TRUE),
+  Max = max(lwage, na.rm = TRUE),
+  N = .N
+)]
+
+kable(summary_stats, digits = 3, caption = "Log Wage Distribution")
+
+# Save Table 1: Log wage distribution
+save_csv(summary_stats, "tab01_log_wage_distribution.csv")
+save_tex(knitr::kable(summary_stats, format="latex", booktabs=TRUE, digits=3,
+                     caption="Log Wage Distribution"),
+         "tab01_log_wage_distribution.tex")
+
+# Mean wage by year
+plot_year <- df[, .(m_lwage = mean(lwage, na.rm = TRUE)), by = year][order(year)]
+
+p_mean <- ggplot(plot_year, aes(x = year, y = m_lwage)) +
+  geom_point(col = "#56B4E9", shape = 16, size = 2) +
+  geom_line(col = "#56B4E9") +
+  labs(x = "Year", y = "Mean log daily wage", title = "Mean Log Wage by Year") +
+  theme_minimal()
+
+print(p_mean)
+
+# Save Figure 1: Mean log wage by year
+save_csv(plot_year, "fig01_mean_log_wage_by_year_data.csv")
+save_png(p_mean, "fig01_mean_log_wage_by_year.png", width=9, height=5.5, dpi=300)
+```
+
+
+# Stage 2: AKM Estimation
+
+## Find Largest Connected Set
+
+```{r connected-set, message=FALSE, warning=FALSE}
+tic("Finding largest connected set...")
+
+# Create compact integer IDs for memory efficiency
+df[, worker_i := .GRP, by = worker]
+df[, firm_i := .GRP, by = firm]
+
+# Save ID maps for potential later use
+worker_map <- unique(df[, .(worker_i, worker)])
+firm_map <- unique(df[, .(firm_i, firm)])
+saveRDS(worker_map, file.path(OUTPUT_PATH, "worker_map.rds"), compress = "xz")
+saveRDS(firm_map, file.path(OUTPUT_PATH, "firm_map.rds"), compress = "xz")
+rm(worker_map, firm_map)
+gc()
+
+# Find largest connected set
+cf <- compfactor(list(f1 = factor(df$worker_i), f2 = factor(df$firm_i)))
+df[, cf := cf]
+df <- df[cf == 1]
+df[, cf := NULL]
+rm(cf)
+gc()
+
+cat("After connected set filter:\n")
+cat("  Observations:", format(nrow(df), big.mark=","), "\n")
+cat("  Unique workers:", format(uniqueN(df$worker), big.mark=","), "\n")
+cat("  Unique firms:", format(uniqueN(df$firm), big.mark=","), "\n")
+
+# Re-create dense IDs
+df[, worker_i := frank(worker_i, ties.method = "dense")]
+df[, firm_i := frank(firm_i, ties.method = "dense")]
+
+# Save observation count for audit
+n_obs_after_connected_set <- nrow(df)
+
+toc()
+```
+
+## Estimate AKM Model
+
+```{r akm-estimation, message=FALSE, warning=FALSE}
+# Preserve firm_size/industry/high_complexity by saving core and joining FEs later
+
+# Create age polynomials (centered at 40, following hw2.R)
+df[, age2 := (age - 40)^2]
+df[, age3 := (age - 40)^3]
+
+# Save core to disk instead of copy() (avoid RAM spike)
+tic("Saving core panel to disk (avoids copy() RAM peak)...")
+core_path <- file.path(OUTPUT_PATH, "core_pre_akm.rds")
+saveRDS(df, core_path, compress = FALSE)
+toc()
+
+# Build slim AKM dataset with integer IDs to save RAM
+akm_df <- df[, .(worker_i, firm_i, year, lwage, age2, age3)]
+
+# Free df from memory - we'll reload from disk later
+rm(df)
+gc()
+
+tic("Estimating AKM model with compact integer IDs...")
+
+# AKM: log wage = worker FE + firm FE + year FE + age polynomials
+# Using integer IDs (worker_i, firm_i) instead of character strings
+# Note: fixest removes FE singletons; we must align df to the estimated sample.
+est <- feols(
+  lwage ~ age2 + age3 | worker_i + firm_i + year,
+  data = akm_df,
+  fixef.rm = "singleton",
+  mem.clean = TRUE
+)
+
+# Keep only observations used in estimation (after singleton removal)
+obs_used <- obs(est)
+obs_used <- obs_used[obs_used > 0]
+akm_df <- akm_df[obs_used]
+
+# Save observation counts for sample flow audit
+n_obs_after_singleton <- nrow(akm_df)
+cat("\n[DIAGNOSTIC] Observations after singleton removal:", format(n_obs_after_singleton, big.mark=","), "\n")
+if (exists("n_obs_after_cleaning") && exists("n_obs_after_connected_set")) {
+  sample_flow <- data.table(
+    stage = c("after_cleaning_pre_connected_set", "after_connected_set", "after_akm_singleton_removal"),
+    n_obs = c(n_obs_after_cleaning, n_obs_after_connected_set, n_obs_after_singleton)
+  )
+  saveRDS(sample_flow, file = paste0(OUTPUT_PATH, "sample_flow.rds"), compress = "xz")
+  fwrite(sample_flow, file = paste0(OUTPUT_PATH, "sample_flow.csv"))
+}
+
+# Extract FE estimates robustly via fixef()
+fes <- fixef(est)
+
+# Map FEs via match(names()) to avoid large as.character vectors
+
+# Worker FE: map via match on names (integers stored as character names)
+w_names <- as.integer(names(fes$worker_i))
+w_vals  <- unname(fes$worker_i)
+akm_df[, worker_fe := w_vals[match(worker_i, w_names)]]
+
+# Firm FE
+f_names <- as.integer(names(fes$firm_i))
+f_vals  <- unname(fes$firm_i)
+akm_df[, firm_fe := f_vals[match(firm_i, f_names)]]
+
+# Year FE (small, but same pattern for consistency)
+y_names <- as.integer(names(fes$year))
+y_vals  <- unname(fes$year)
+akm_df[, year_fe := y_vals[match(year, y_names)]]
+
+# Clean up lookup vectors
+rm(w_names, w_vals, f_names, f_vals, y_names, y_vals)
+gc()
+
+# Calculate Xb and residuals
+b_age2 <- unname(est$coefficients["age2"])
+b_age3 <- unname(est$coefficients["age3"])
+
+akm_df[, xb := age2 * b_age2 + age3 * b_age3 + year_fe]
+akm_df[, e := lwage - worker_fe - firm_fe - xb]
+
+toc()
+
+# Model summary
+r2 <- as.numeric(fitstat(est, "r2"))
+
+cat("\nAKM Model Summary:\n")
+cat("  nobs (after singleton removal):", nobs(est), "\n")
+cat("  Age^2 coefficient:", round(b_age2, 6), "\n")
+cat("  Age^3 coefficient:", round(b_age3, 6), "\n")
+cat("  R-squared:", round(r2, 4), "\n")
+
+# Free estimation object to release memory
+rm(est, fes)
+gc()
+
+# Reload core from disk and join FEs by reference
+tic("Reloading core and joining FEs by reference...")
+
+# Create FE table with keys for joining
+fe_table <- akm_df[, .(worker_i, firm_i, year, worker_fe, firm_fe, year_fe, xb, e)]
+rm(akm_df)
+gc()
+
+# Reload core from disk
+df <- readRDS(core_path)
+setDT(df)
+
+# Remove rows that were dropped by singleton removal using semi-join
+# First, set keys for efficient join
+setkey(df, worker_i, firm_i, year)
+setkey(fe_table, worker_i, firm_i, year)
+
+# Keep only observations that survived AKM (inner join via subsetting)
+df <- df[fe_table[, .(worker_i, firm_i, year)], nomatch = NULL]
+
+# Join FE columns by reference (avoids creating full copy)
+df[fe_table, `:=`(
+  worker_fe = i.worker_fe,
+  firm_fe = i.firm_fe,
+  year_fe = i.year_fe,
+  xb = i.xb,
+  e = i.e
+), on = c("worker_i", "firm_i", "year")]
+
+rm(fe_table)
+gc()
+
+# Delete temporary core file
+if (file.exists(core_path)) {
+  file.remove(core_path)
+}
+
+toc()
+```
+
+
+## Variance Decomposition
+
+```{r variance-decomposition, message=FALSE, warning=FALSE}
+# Covariance matrix (normalized by variance of lwage)
+mcov <- cov(df[, .(worker_fe, firm_fe, xb, e)])
+lwage_var <- var(df[, lwage])
+mcov_norm <- mcov / lwage_var
+
+cat("Variance Decomposition (share of total variance):\n")
+cat("  Var(worker_fe):", round(mcov_norm[1,1], 3), "\n")
+cat("  Var(firm_fe):", round(mcov_norm[2,2], 3), "\n")
+cat("  Var(Xb):", round(mcov_norm[3,3], 3), "\n")
+cat("  Var(residual):", round(mcov_norm[4,4], 3), "\n")
+cat("  2*Cov(worker_fe, firm_fe):", round(2*mcov_norm[1,2], 3), "\n")
+cat("  Total:", round(sum(mcov_norm), 3), "\n")
+
+# Correlation matrix
+mcor <- cor(df[, .(worker_fe, firm_fe, xb, e)])
+cat("\nCorrelation(worker_fe, firm_fe):", round(mcor[1,2], 3), "\n")
+
+kable(round(mcov_norm, 3), caption = "Normalized Covariance Matrix")
+
+# Save Table 2: AKM normalized covariance matrix
+mcov_df <- data.frame(component = rownames(mcov_norm), mcov_norm, row.names = NULL)
+save_csv(mcov_df, "tab02_akm_cov_matrix_norm.csv")
+save_tex(knitr::kable(round(mcov_norm, 3), format="latex", booktabs=TRUE,
+                     caption="Normalized Covariance Matrix (divided by Var(lwage))"),
+         "tab02_akm_cov_matrix_norm.tex")
+
+# Save Table 3: AKM variance decomposition (paper-ready)
+akm_decomp <- data.frame(
+  Term = c("Var(worker FE)", "Var(firm FE)", "Var(observables xb)", "Var(residual)",
+           "2*Cov(worker FE, firm FE)",
+           "2*Cov(worker FE, xb)", "2*Cov(worker FE, e)",
+           "2*Cov(firm FE, xb)", "2*Cov(firm FE, e)",
+           "2*Cov(xb, e)",
+           "TOTAL"),
+  Share = c(mcov_norm[1,1], mcov_norm[2,2], mcov_norm[3,3], mcov_norm[4,4],
+            2*mcov_norm[1,2],
+            2*mcov_norm[1,3], 2*mcov_norm[1,4],
+            2*mcov_norm[2,3], 2*mcov_norm[2,4],
+            2*mcov_norm[3,4],
+            sum(mcov_norm))
+)
+save_csv(akm_decomp, "tab03_akm_variance_decomposition.csv")
+```
+
+# Stage 3: Mentor Identification
+
+## Classify Firms and Workers
+
+```{r identify-mentors, message=FALSE, warning=FALSE}
+# PHASE 3 & 4: Source firms = top 20% size/FE; mentors activate after 3 years
+
+tic("Identifying source firms and mentors...")
+
+# If re-running, drop prior classification columns to avoid .x/.y merge suffixes
+cols_to_drop <- intersect(
+  c("high_prod_firm", "high_ability_worker", "year_in_high_prod", "is_mentor",
+    "is_source_firm", "years_in_source", "is_active_mentor", "firm_fe_pct", 
+    "firm_size_pct", "worker_fe_pct"),
+  names(df)
+)
+if (length(cols_to_drop) > 0) {
+  df[, (cols_to_drop) := NULL]
+}
+
+# Step 1: Classify source firms (top 20% size and FE)
+
+# Get average firm size across years (pre-AKM if available)
+if (exists("firm_avg_size_full")) {
+  firm_avg_size <- firm_avg_size_full
+  cat("Using firm_avg_size_full (pre-AKM) for source firm classification\n")
+} else {
+  firm_avg_size <- df[, .(avg_firm_size = mean(firm_size, na.rm=TRUE)), by = firm]
+  cat("WARNING: firm_avg_size_full not found; using post-AKM size\n")
+}
+
+# Get unique firm FEs
+firm_fe_unique <- unique(df[, .(firm, firm_fe)])
+
+# Join size info by reference
+setkey(firm_fe_unique, firm)
+setkey(firm_avg_size, firm)
+firm_fe_unique[firm_avg_size, avg_firm_size := i.avg_firm_size, on = "firm"]
+firm_class <- firm_fe_unique
+
+# Calculate percentiles
+firm_class[, firm_fe_pct := frank(firm_fe) / .N]
+firm_class[, firm_size_pct := frank(avg_firm_size) / .N]
+
+# Source firms: Top 20% by BOTH size AND firm FE
+firm_class[, is_source_firm := (firm_fe_pct > 0.80 & firm_size_pct > 0.80)]
+
+# Save Appendix Table A1: Source firms summary
+tab_source <- data.frame(
+  total_firms = nrow(firm_class),
+  source_firms = sum(firm_class$is_source_firm),
+  share_source = mean(firm_class$is_source_firm),
+  fe_cut = quantile(firm_class$firm_fe_pct, 0.80, na.rm=TRUE),
+  size_cut = quantile(firm_class$firm_size_pct, 0.80, na.rm=TRUE)
+)
+save_csv(tab_source, "app_tab01_source_firms_summary.csv")
+
+# Join source firm status by reference
+setkey(df, firm)
+setkey(firm_class, firm)
+df[firm_class, is_source_firm := i.is_source_firm, on = "firm"]
+
+# Step 2: Classify high-ability workers (top 25% worker FE)
+
+  worker_fe_unique <- unique(df[, .(worker, worker_fe)])
+  cutoff_worker_fe <- quantile(worker_fe_unique$worker_fe, 0.75, na.rm = TRUE)
+  worker_fe_unique[, high_ability_worker := worker_fe >= cutoff_worker_fe]
+
+# Join worker ability by reference
+setkey(df, worker)
+setkey(worker_fe_unique, worker)
+df[worker_fe_unique, high_ability_worker := i.high_ability_worker, on = "worker"]
+
+# SAFETY: Ensure no NA values before cumsum (avoid silent propagation)
+df[is.na(is_source_firm), is_source_firm := FALSE]
+df[is.na(high_ability_worker), high_ability_worker := FALSE]
+
+# Step 3: Time-varying mentor status
+
+  # Check for duplicate worker-year rows
+  dup_wy <- df[, .N, by = .(worker, year)][N > 1]
+
+  # CRITICAL: Sort data by worker and year for cumsum to work correctly
+  setorder(df, worker, year)
+
+  if (nrow(dup_wy) > 0) {
+    # Robust: compute mentor status on unique worker-year table
+    wy <- unique(df[, .(worker, year, is_source_firm, high_ability_worker)])
+    setorder(wy, worker, year)
+    wy[, years_in_source := cumsum(as.integer(is_source_firm)), by = worker]
+    wy[, is_active_mentor := (high_ability_worker == TRUE & years_in_source >= 3)]
+
+    df[wy, `:=`(
+      years_in_source = i.years_in_source,
+      is_active_mentor = i.is_active_mentor
+    ), on = .(worker, year)]
+
+    rm(wy)
+    gc()
+  } else {
+    # Calculate cumulative years spent in source firms
+    # Use as.integer() for safety (TRUE=1, FALSE=0)
+    df[, years_in_source := cumsum(as.integer(is_source_firm)), by = worker]
+
+    # ACTIVE MENTOR: high-ability worker who ALREADY has 3+ years in source firms
+    # This is time-varying: a worker is only a mentor AFTER accumulating experience
+    df[, is_active_mentor := (high_ability_worker == TRUE & years_in_source >= 3)]
+  }
+
+  # Diagnostic: Compare old (static) vs new (time-varying) definition
+static_mentors <- df[high_ability_worker == TRUE, .(
+  ever_qualifies = any(years_in_source >= 3)
+), by = worker][ever_qualifies == TRUE]
+
+# Show when mentors actually become active
+mentor_activation <- df[is_active_mentor == TRUE, .(
+  first_active_year = min(year)
+), by = worker]
+
+# Save Appendix Table A2: Mentor activation quantiles
+tab_act <- as.data.frame(quantile(mentor_activation$first_active_year, na.rm=TRUE))
+tab_act$stat <- rownames(tab_act)
+rownames(tab_act) <- NULL
+names(tab_act)[1] <- "first_active_year"
+save_csv(tab_act, "app_tab02_mentor_activation_quantiles.csv")
+
+rm(firm_fe_unique, firm_avg_size, firm_class, worker_fe_unique, static_mentors, mentor_activation)
+gc()
+
+toc()
+```
+
+## Identify Mentor Arrival Events
+
+```{r identify-events, message=FALSE, warning=FALSE}
+# Identify active mentor arrivals at non-source firms and tag source complexity
+
+tic("Identifying mentor arrival events...")
+
+# If re-running, drop prior event-study columns to avoid .x/.y merge suffixes
+cols_to_drop <- intersect(
+  c("event_year", "rel_time", "first_year_in_firm", "is_incumbent",
+    "mentor_from_high_complexity", "in_firm_pre_event",
+    "event_year_any", "rel_time_any", "mentor_from_high_complexity_any",
+    "in_firm_pre_event_any", "is_treated_incumbent_any", "is_control_any"),
+  names(df)
+)
+if (length(cols_to_drop) > 0) {
+  df[, (cols_to_drop) := NULL]
+}
+
+# Step 1: Mentor source complexity pre-activation
+
+# For each mentor, identify if they ever worked in a high-complexity sector
+# while at a source firm, BEFORE they become active (avoid time-travel).
+mentor_activation_year <- df[is_active_mentor == TRUE, .(
+  first_active_year = min(year)
+), by = worker]
+
+mentor_source_info <- df[mentor_activation_year, on = "worker"]
+# Use year < first_active_year to avoid contemporaneous/post information
+mentor_source_info <- mentor_source_info[
+  !is.na(first_active_year) & is_source_firm == TRUE & high_ability_worker == TRUE & year < first_active_year,
+  .(ever_high_complexity = any(high_complexity_sector == TRUE)),
+  by = worker
+]
+
+# Diagnostic: compare observed mentor history to total active mentors
+n_mentors_expected <- uniqueN(df[is_active_mentor == TRUE, worker])
+n_mentors_observed <- nrow(mentor_source_info)
+coverage_pct <- 100 * n_mentors_observed / n_mentors_expected
+
+cat("Mentor type coverage:", n_mentors_observed, "/", n_mentors_expected,
+    "(", round(coverage_pct, 1), "%)\n")
+
+if (coverage_pct < 90) {
+  warning("<90% of active mentors have traceable source-firm history")
+}
+
+# Save Appendix Table A3: Mentor type coverage
+tab_cov <- data.frame(
+  mentors_expected = n_mentors_expected,
+  mentors_observed_pre_activation = n_mentors_observed,
+  coverage_pct = coverage_pct
+)
+save_csv(tab_cov, "app_tab03_mentor_type_coverage.csv")
+
+# Also check NA within observed mentors (should be ~0 if filter is working)
+n_mentors_na <- sum(is.na(mentor_source_info$ever_high_complexity))
+if (n_mentors_na > 0) {
+  cat("Mentors with NA knowledge type (within observed):", n_mentors_na, "\n")
+}
+
+# Impute NA as FALSE (low-complexity) - standard approach
+mentor_source_info[is.na(ever_high_complexity), ever_high_complexity := FALSE]
+
+cat("Mentors from high-complexity sectors:",
+    sum(mentor_source_info$ever_high_complexity, na.rm=TRUE), "\n")
+cat("Mentors from low-complexity sectors:",
+    sum(!mentor_source_info$ever_high_complexity, na.rm=TRUE), "\n")
+
+# Step 2: First active mentor arrival at non-source firm
+
+# An arrival event is when an ACTIVE mentor joins a non-source firm
+# Note: The mentor must already be "active" (have 3+ years at source firms)
+# Enforce t-1 strict (year == year_lag + 1) and source_lag to avoid gap misdating
+setorder(df, worker, year)
+df[, firm_lag := data.table::shift(firm, n = 1L, type = "lag"), by = worker]
+df[, year_lag := data.table::shift(year, n = 1L, type = "lag"), by = worker]
+df[, source_lag := data.table::shift(is_source_firm, n = 1L, type = "lag"), by = worker]
+
+mentor_moves <- df[
+  is_active_mentor == TRUE &
+    is_source_firm == FALSE &
+    !is.na(firm_lag) &
+    year == year_lag + 1L &     # t-1 strict (annual transition only)
+    firm != firm_lag &
+    source_lag == TRUE          # mentor was at source firm in t-1
+  ,
+  .(first_arrival = min(year)),
+  by = .(worker, firm)
+]
+
+df[, c("firm_lag", "year_lag", "source_lag") := NULL]
+
+# Join mentor source info by reference
+setkey(mentor_moves, worker)
+setkey(mentor_source_info, worker)
+mentor_moves[mentor_source_info, ever_high_complexity := i.ever_high_complexity, on = "worker"]
+
+# For each firm, find the first mentor arrival AND their complexity
+firm_first_mentor <- mentor_moves[, .(
+  event_year = min(first_arrival),
+  mentor_from_high_complexity = any(ever_high_complexity[first_arrival == min(first_arrival)], na.rm = TRUE)
+), by = firm]
+
+# Avoid NA in mentor complexity flag
+firm_first_mentor[is.na(mentor_from_high_complexity), mentor_from_high_complexity := FALSE]
+
+cat("Treated firms (high-complexity mentors):",
+    sum(firm_first_mentor$mentor_from_high_complexity == TRUE, na.rm=TRUE), "\n")
+cat("Treated firms (low-complexity mentors):",
+    sum(firm_first_mentor$mentor_from_high_complexity == FALSE, na.rm=TRUE), "\n")
+cat("Total treated firms:", nrow(firm_first_mentor), "\n")
+
+# Save Table 4: Treated firms counts
+tab_treated_counts <- data.frame(
+  metric = c("Treated firms (any mentor)",
+             "Treated firms (high-complexity mentor)",
+             "Treated firms (low-complexity mentor)"),
+  value = c(nrow(firm_first_mentor),
+            sum(firm_first_mentor$mentor_from_high_complexity == TRUE, na.rm=TRUE),
+            sum(firm_first_mentor$mentor_from_high_complexity == FALSE, na.rm=TRUE))
+)
+save_csv(tab_treated_counts, "tab04_treated_firms_counts.csv")
+
+# Save Table 5 & Figure 2: Treated firms by event year
+tab_event_year <- firm_first_mentor[, .N, by=event_year][order(event_year)]
+save_csv(tab_event_year, "tab05_treated_firms_by_event_year.csv")
+
+p_event_year <- ggplot(tab_event_year, aes(x=event_year, y=N)) +
+  geom_col(fill = "#56B4E9", alpha=0.8) +
+  labs(x="Event year (first mentor arrival)", y="Number of treated firms",
+       title="Treated Firms by Event Year") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+print(p_event_year)
+save_png(p_event_year, "fig02_treated_firms_by_event_year.png", width=9, height=5.5, dpi=300)
+
+# Step 3: Join event info to main data by reference
+
+# Join firm_first_mentor by reference
+setkey(df, firm)
+setkey(firm_first_mentor, firm)
+df[firm_first_mentor, `:=`(
+  event_year = i.event_year,
+  mentor_from_high_complexity = i.mentor_from_high_complexity
+), on = "firm"]
+
+# Create relative time variable
+df[, rel_time := year - event_year]
+
+# Robustness: any-link mentor arrival (MIN_DAYS_DEST)
+wf_moves_path <- paste0(OUTPUT_PATH, "wf_for_moves.rds")
+if (file.exists(wf_moves_path)) {
+  wf_for_moves <- readRDS(wf_moves_path)
+
+  # Join source-firm status by reference
+  firm_source <- unique(df[, .(firm, is_source_firm)])
+  setkey(wf_for_moves, firm)
+  setkey(firm_source, firm)
+  wf_for_moves[firm_source, is_source_firm := i.is_source_firm, on = "firm"]
+  wf_for_moves[is.na(is_source_firm), is_source_firm := FALSE]
+  rm(firm_source)
+
+  # Join active mentor status by reference
+  mentor_years <- unique(df[is_active_mentor == TRUE, .(worker, year)])
+  mentor_years[, is_active_mentor := TRUE]
+  setkey(wf_for_moves, worker, year)
+  setkey(mentor_years, worker, year)
+  wf_for_moves[mentor_years, is_active_mentor := i.is_active_mentor, on = c("worker", "year")]
+  wf_for_moves[is.na(is_active_mentor), is_active_mentor := FALSE]
+  rm(mentor_years)
+
+  # Any-link arrivals: enforce t-1 strict and compute any_source_lag on unique worker-year
+  
+  # Step 1: Create unique worker-year table with any_source flag
+  wy_source <- wf_for_moves[, .(any_source = any(is_source_firm)), by = .(worker, year)]
+  
+  # Step 2: Calculate strict t-1 lag on unique worker-year
+  setorder(wy_source, worker, year)
+  wy_source[, year_lag := data.table::shift(year, n = 1L, type = "lag"), by = worker]
+  wy_source[, any_source_lag_raw := data.table::shift(any_source, n = 1L, type = "lag"), by = worker]
+  
+  # Only accept lag if it is truly t-1 (strict annual)
+  wy_source[, any_source_lag := (year_lag == year - 1L) & (any_source_lag_raw == TRUE)]
+  wy_source[is.na(any_source_lag), any_source_lag := FALSE]
+  
+  # Step 3: Join back to wf_for_moves (keep only the lag, not any_source itself)
+  wf_for_moves[wy_source, any_source_lag := i.any_source_lag, on = .(worker, year)]
+  wf_for_moves[is.na(any_source_lag), any_source_lag := FALSE]
+  
+  rm(wy_source)  # Clean up temp table
+  
+  # Now check for new link with t-1 strict
+  setorder(wf_for_moves, worker, firm, year)
+  wf_for_moves[, year_lag := data.table::shift(year, n = 1L, type = "lag"), by = .(worker, firm)]
+  wf_for_moves[, days_lag := data.table::shift(days_sum, n = 1L, type = "lag"), by = .(worker, firm)]
+  
+  # worked_here_tminus1: TRUE only if worked at this exact firm in year-1
+  wf_for_moves[, worked_here_tminus1 :=
+                 (year_lag == year - 1L) & (!is.na(days_lag) & days_lag > 0)]
+  wf_for_moves[is.na(worked_here_tminus1), worked_here_tminus1 := FALSE]
+
+  mentor_moves_any <- wf_for_moves[
+    is_active_mentor == TRUE &
+      is_source_firm == FALSE &
+      !is.na(days_sum) & days_sum >= MIN_DAYS_DEST &
+      worked_here_tminus1 == FALSE &   # new link (not worked here in t-1)
+      any_source_lag == TRUE           # was at source firm in t-1 (now correct)
+    ,
+    .(first_arrival_any = min(year)),
+    by = .(worker, firm)
+  ]
+
+  # Clean up temp columns
+  wf_for_moves[, c("year_lag", "days_lag", "worked_here_tminus1", "any_source_lag") := NULL]
+
+  # Join mentor source complexity by reference
+  setkey(mentor_moves_any, worker)
+  setkey(mentor_source_info, worker)
+  mentor_moves_any[mentor_source_info, ever_high_complexity := i.ever_high_complexity, on = "worker"]
+
+  # First arrival by firm (any-link definition)
+  firm_first_mentor_any <- mentor_moves_any[, .(
+    event_year_any = min(first_arrival_any),
+    mentor_from_high_complexity_any = any(ever_high_complexity[first_arrival_any == min(first_arrival_any)], na.rm = TRUE)
+  ), by = firm]
+
+  # Avoid NA in mentor complexity flag (any-link)
+  firm_first_mentor_any[is.na(mentor_from_high_complexity_any), mentor_from_high_complexity_any := FALSE]
+
+  # Join any-link event info by reference
+  setkey(df, firm)
+  setkey(firm_first_mentor_any, firm)
+  df[firm_first_mentor_any, `:=`(
+    event_year_any = i.event_year_any,
+    mentor_from_high_complexity_any = i.mentor_from_high_complexity_any
+  ), on = "firm"]
+  df[, rel_time_any := year - event_year_any]
+
+  cat("\n--- Robustness: Any-Link Mentor Arrivals ---\n")
+  cat("MIN_DAYS_DEST:", MIN_DAYS_DEST, "\n")
+  cat("Firms receiving any-link mentors:", nrow(firm_first_mentor_any), "\n")
+  cat("Mentors with any-link arrivals:", uniqueN(mentor_moves_any$worker), "\n")
+
+  rm(wf_for_moves, mentor_moves_any, firm_first_mentor_any)
+} else {
+  cat("\n[Robustness] wf_for_moves.rds not found; skipping any-link arrivals\n")
+}
+
+# Step 4: Identify incumbents (present before mentor arrives)
+
+# First year this worker was in this firm
+df[, first_year_in_firm := min(year), by = .(worker, firm)]
+
+# Was the worker present in the year before the mentor arrived?
+df[, in_firm_pre_event := if (!is.na(event_year[1])) any(year == (event_year[1] - 1)) else FALSE,
+   by = .(worker, firm)]
+
+# Incumbent = in treated firm before event AND is NOT a mentor themselves
+df[, is_incumbent := !is.na(event_year) & in_firm_pre_event & is_active_mentor == FALSE]
+
+cat("Incumbent workers:", uniqueN(df[is_incumbent == TRUE, worker]), "\n")
+
+# Any-link incumbents (robustness)
+if ("event_year_any" %in% names(df)) {
+  df[, in_firm_pre_event_any := if (!is.na(event_year_any[1])) any(year == (event_year_any[1] - 1)) else FALSE,
+     by = .(worker, firm)]
+  df[, is_treated_incumbent_any := !is.na(event_year_any) & in_firm_pre_event_any & is_active_mentor == FALSE]
+}
+
+
+# Diagnostic: compare strict vs relaxed t-1 filters for annual switch rate
+tryCatch({
+  # CRITICAL: Ensure proper ordering before shift() - this was missing before!
+  setorder(df, worker, year)
+  
+  df[, firm_lag_diag := data.table::shift(firm, n = 1L, type = "lag"), by = worker]
+  df[, year_lag_diag := data.table::shift(year, n = 1L, type = "lag"), by = worker]
+  df[, source_lag_diag := data.table::shift(is_source_firm, n = 1L, type = "lag"), by = worker]
+
+  # RELAXED: allows temporal gaps (year != year_lag + 1)
+  mentor_moves_relaxed <- df[
+    is_active_mentor == TRUE &
+      is_source_firm == FALSE &
+      !is.na(firm_lag_diag) &
+      firm != firm_lag_diag &
+      source_lag_diag == TRUE,
+    .(first_arrival = min(year)),
+    by = .(worker, firm)
+  ]
+
+  # STRICT: requires consecutive years (year == year_lag + 1)
+  mentor_moves_strict <- df[
+    is_active_mentor == TRUE &
+      is_source_firm == FALSE &
+      !is.na(firm_lag_diag) &
+      year == year_lag_diag + 1L &   # <-- The ONLY difference
+      firm != firm_lag_diag &
+      source_lag_diag == TRUE,
+    .(first_arrival = min(year)),
+    by = .(worker, firm)
+  ]
+
+  df[, c("firm_lag_diag", "year_lag_diag", "source_lag_diag") := NULL]
+
+  # Event-level counts (worker-firm)
+  n_events_relaxed <- nrow(mentor_moves_relaxed)
+  n_events_strict  <- nrow(mentor_moves_strict)
+  retention_rate   <- if (n_events_relaxed > 0) n_events_strict / n_events_relaxed else NA
+
+  # Firm-level counts (for treatment assignment context)
+  n_firms_relaxed <- uniqueN(mentor_moves_relaxed$firm)
+  n_firms_strict  <- uniqueN(mentor_moves_strict$firm)
+  retention_firms <- if (n_firms_relaxed > 0) n_firms_strict / n_firms_relaxed else NA
+
+  cat("Strict t-1 retention (events):", format(n_events_strict, big.mark=","),
+      "/", format(n_events_relaxed, big.mark=","),
+      "(", ifelse(is.na(retention_rate), "NA", paste0(round(100 * retention_rate, 1), "%")), ")\n")
+  cat("Strict t-1 retention (firms):", format(n_firms_strict, big.mark=","),
+      "/", format(n_firms_relaxed, big.mark=","),
+      "(", ifelse(is.na(retention_firms), "NA", paste0(round(100 * retention_firms, 1), "%")), ")\n")
+
+  # SANITY CHECK: strict must be subset of relaxed (mathematically required)
+  stopifnot(n_events_strict <= n_events_relaxed)
+  stopifnot(n_firms_strict <= n_firms_relaxed)
+
+  # Diagnostic saved to output files
+  if (!is.na(retention_rate) && retention_rate < 0.7) {
+    warning("Less than 70% of candidate events pass strict t-1 filter - frequent employment gaps detected")
+  }
+
+  rm(mentor_moves_relaxed, mentor_moves_strict)
+  gc()
+
+}, error = function(e) {
+  cat("WARNING: Event filter diagnostic failed:", conditionMessage(e), "\n")
+  cat("This is a non-critical diagnostic; pipeline continues.\n")
+})
+
+rm(mentor_activation_year, mentor_source_info, mentor_moves, firm_first_mentor)
+gc()
+
+toc()
+```
+
+# Stage 4: Event Study
+
+## Prepare Event Study Sample
+
+```{r event-study-sample, message=FALSE, warning=FALSE}
+# Build event-study sample with corrected controls and as-of-year tenure
+
+setDT(df)
+
+# Step 1: Tenure as-of-year within continuous spells (no future conditioning)
+
+tic("Calculating tenure as-of-year...")
+
+# Sort data for spell identification
+setorder(df, worker, firm, year)
+
+# Identify spell breaks: year gap > 1 means new spell
+df[, year_gap := year - data.table::shift(year, n = 1L, type = "lag"), by = .(worker, firm)]
+df[is.na(year_gap), year_gap := 1]  # First obs in worker-firm has no lag
+
+# Create spell ID: increment when gap > 1
+df[, new_spell := as.integer(year_gap > 1)]
+df[, spell_id := cumsum(new_spell), by = .(worker, firm)]
+
+# Calculate tenure AS-OF this year within the current spell
+# This is a cumulative count that ONLY uses past/current info, not future
+df[, tenure_as_of_year := seq_len(.N), by = .(worker, firm, spell_id)]
+
+cat("\n--- Tenure As-Of-Year Distribution (No Future Conditioning) ---\n")
+cat("Mean tenure as-of-year:", round(mean(df$tenure_as_of_year), 2), "\n")
+print(quantile(df$tenure_as_of_year, probs = c(0.25, 0.5, 0.75, 0.9, 0.95)))
+
+# Clean up temp columns
+df[, c("year_gap", "new_spell", "spell_id") := NULL]
+
+
+toc()
+
+# Step 2: Define control group (incumbent-like)
+
+# Control = never treated, non-source, not mentor, tenure >= 2 as-of-year
+df[, is_control := is.na(event_year) & 
+                   is_source_firm == FALSE & 
+                   is_active_mentor == FALSE &
+                   tenure_as_of_year >= 2]
+
+# Treated incumbent = in a treated firm, was there before mentor, not a mentor
+# Symmetric tenure rule computed in-place (avoid merge)
+df[, ok_treated :=
+     any(year == event_year[1] - 1L & tenure_as_of_year >= 2, na.rm = TRUE),
+   by = .(worker, firm)]
+df[is.na(ok_treated), ok_treated := FALSE]
+
+# Update treated incumbent definition with symmetric tenure rule
+df[, is_treated_incumbent := !is.na(event_year) & in_firm_pre_event & is_active_mentor == FALSE & ok_treated]
+
+cat("\n--- Control Group Diagnostic ---\n")
+cat("Control observations (incumbent-like, tenure >= 2 as-of-year):",
+    format(sum(df$is_control, na.rm=TRUE), big.mark=","), "\n")
+cat("Treated incumbent observations:",
+    format(sum(df$is_treated_incumbent, na.rm=TRUE), big.mark=","), "\n")
+
+# Any-link controls (robustness)
+if ("event_year_any" %in% names(df)) {
+  df[, is_control_any := is.na(event_year_any) &
+                         is_source_firm == FALSE &
+                         is_active_mentor == FALSE &
+                         tenure_as_of_year >= 2]
+
+  # FIX #6 (any-link): Also use := in-place
+  df[, ok_treated_any :=
+       any(year == event_year_any[1] - 1L & tenure_as_of_year >= 2, na.rm = TRUE),
+     by = .(worker, firm)]
+  df[is.na(ok_treated_any), ok_treated_any := FALSE]
+
+  df[, is_treated_incumbent_any := !is.na(event_year_any) & in_firm_pre_event_any & is_active_mentor == FALSE & ok_treated_any]
+
+  df[, ok_treated_any := NULL]
+}
+
+df[, ok_treated := NULL]
+
+
+
+# Step 3: Build event study dataset
+
+# PROTECTION: Check if any treated firms exist before calculating year bounds
+if (all(is.na(df$event_year))) {
+  stop("ERROR: No treated firms found (event_year is NA for all observations).\nCheck mentor identification and arrival event logic.")
+}
+
+# Define calendar year window based on event years
+year_min <- min(df[!is.na(event_year), event_year], na.rm = TRUE) - 3
+year_max <- max(df[!is.na(event_year), event_year], na.rm = TRUE) + 4
+
+cat("\n--- Event Year Window ---\n")
+cat("Earliest event year:", year_min + 3, "\n")
+cat("Latest event year:", year_max - 4, "\n")
+cat("Sample window:", year_min, "to", year_max, "\n")
+
+
+# Encode never-treated cohort for sunab (use year outside observed range)
+never_treated_year <- as.integer(max(df$year, na.rm = TRUE) + 1000L)
+
+# LOW_MEMORY_MODE builds fy directly to save RAM
+if (LOW_MEMORY_MODE) {
+  cat("\n=== LOW MEMORY MODE: Building fy directly from df ===\n")
+
+  tic("Building firm-year dataset directly (skipping worker-year es_df)...")
+
+  # Create compact integer IDs using worker_i/firm_i from connected set
+  if (!("firm_i" %in% names(df))) {
+    df[, firm_i := .GRP, by = firm]
+  }
+
+  # Aggregate directly to fy to avoid large worker-year table
+
+  # Quick diagnostics on eligible observations (without materializing)
+  n_treated_obs <- df[(is_treated_incumbent & rel_time >= -3 & rel_time <= 4), .N]
+  n_control_obs <- df[(is_control & year >= year_min & year <= year_max), .N]
+
+  cat("\n--- Event Study Sample Summary (LOW_MEMORY_MODE) ---\n")
+  cat("  Treated worker-year observations:", format(n_treated_obs, big.mark=","), "\n")
+  cat("  Control worker-year observations:", format(n_control_obs, big.mark=","), "\n")
+  cat("  Total eligible observations:", format(n_treated_obs + n_control_obs, big.mark=","), "\n")
+
+  rm(n_treated_obs, n_control_obs)
+
+  # Aggregate directly to firm-year level (no df_es intermediate)
+  fy <- df[
+    (is_treated_incumbent & rel_time >= -3 & rel_time <= 4) |
+      (is_control & year >= year_min & year <= year_max),
+    {
+      # Compute inline to avoid creating intermediate columns
+      ey <- fifelse(is.na(event_year), never_treated_year, as.integer(event_year))
+      tr <- as.integer(!is.na(event_year))
+      mh <- as.integer(mentor_from_high_complexity)
+
+      .(
+        mean_lwage = mean(lwage, na.rm = TRUE),
+        n_workers = .N,
+        event_year_sa = ey[1L],
+        is_treated = max(tr, na.rm = TRUE),
+        mentor_from_high_complexity = if (max(tr, na.rm = TRUE) == 1L) {
+          if (all(is.na(mh))) NA_integer_ else max(mh, na.rm = TRUE)
+        } else {
+          NA_integer_
+        }
+      )
+    },
+    by = .(firm_i, year)
+  ]
+
+  # Rename firm_i to firm_id for consistency with downstream code
+  setnames(fy, "firm_i", "firm_id")
+
+  cat("\n--- Firm-Year Dataset Summary ---\n")
+  cat("  Total firm-years:", format(nrow(fy), big.mark=","), "\n")
+  cat("  Treated firm-years:", format(sum(fy$is_treated == 1, na.rm = TRUE), big.mark=","), "\n")
+  cat("  Control firm-years:", format(sum(fy$is_treated == 0, na.rm = TRUE), big.mark=","), "\n")
+
+  # Save checkpoint (use gzip instead of xz for speed and lower memory overhead)
+  saveRDS(fy, paste0(OUTPUT_PATH, "checkpoint_fy_direct.rds"), compress = "gzip")
+  cat("Saved fy checkpoint\n")
+
+  # Clean up (df_es no longer created - aggregation done directly)
+  gc()
+
+  # Set es_df to NULL to signal LOW_MEMORY_MODE in regression chunk
+  es_df <- NULL
+  es_df_any <- NULL
+
+  toc()
+
+} else {
+  # Standard mode: build full es_df (worker-year level)
+  cat("\n=== STANDARD MODE: Building full es_df (worker-year level) ===\n")
+
+  # Event study variables (worker + year FE absorb age effects)
+  es_df <- df[
+    (is_treated_incumbent & rel_time >= -3 & rel_time <= 4) |
+      (is_control & year >= year_min & year <= year_max),
+    .(
+      firm = firm,
+      worker = worker,
+      year = as.integer(year),
+      lwage = as.numeric(lwage),
+      rel_time = as.integer(rel_time),
+      event_year = as.integer(event_year),
+      is_treated = as.integer(!is.na(event_year)),
+      mentor_from_high_complexity = as.integer(mentor_from_high_complexity)
+    )
+  ]
+
+  es_df[, event_year_sa := ifelse(is.na(event_year), never_treated_year, event_year)]
+
+  # Robustness: Any-link event study dataset (MIN_DAYS_DEST)
+  es_df_any <- NULL
+  if ("event_year_any" %in% names(df) && !all(is.na(df$event_year_any))) {
+    year_min_any <- min(df[!is.na(event_year_any), event_year_any], na.rm = TRUE) - 3
+    year_max_any <- max(df[!is.na(event_year_any), event_year_any], na.rm = TRUE) + 4
+
+    es_df_any <- df[
+      (is_treated_incumbent_any == TRUE & rel_time_any >= -3 & rel_time_any <= 4) |
+        (is_control_any == TRUE & year >= year_min_any & year <= year_max_any),
+      .(
+        firm = firm,
+        worker = worker,
+        year = as.integer(year),
+        lwage = as.numeric(lwage),
+        rel_time_any = as.integer(rel_time_any),
+        event_year_any = as.integer(event_year_any),
+        is_treated_any = as.integer(!is.na(event_year_any)),
+        mentor_from_high_complexity_any = as.integer(mentor_from_high_complexity_any)
+      )
+    ]
+
+    never_treated_year_any <- as.integer(max(df$year, na.rm = TRUE) + 1000L)
+    es_df_any[, event_year_any_sa := ifelse(is.na(event_year_any), never_treated_year_any, event_year_any)]
+
+    cat("\n--- Any-Link Event Study Sample Summary ---\n")
+    cat("  MIN_DAYS_DEST:", MIN_DAYS_DEST, "\n")
+    cat("  Total observations:", format(nrow(es_df_any), big.mark=","), "\n")
+    cat("  Treated observations:", format(sum(es_df_any$is_treated_any == 1), big.mark=","), "\n")
+    cat("  Treated firms:", uniqueN(es_df_any[is_treated_any == 1, firm]), "\n")
+  } else {
+    cat("\nNo any-link events found; skipping robustness event study dataset\n")
+  }
+
+  # Step 4: Summary statistics
+
+  cat("\n--- Event Study Sample Summary ---\n")
+  cat("  Total observations:", format(nrow(es_df), big.mark=","), "\n")
+  cat("  Unique workers:", format(uniqueN(es_df$worker), big.mark=","), "\n")
+  cat("  Unique firms:", format(uniqueN(es_df$firm), big.mark=","), "\n")
+  cat("  Years covered:", min(es_df$year), "-", max(es_df$year), "\n")
+
+  cat("\n  Treated vs Control:\n")
+  cat("    Treated observations:", format(sum(es_df$is_treated == 1), big.mark=","), "\n")
+  cat("    Control observations:", format(sum(es_df$is_treated == 0), big.mark=","), "\n")
+  cat("    Treated firms:", uniqueN(es_df[is_treated == 1, firm]), "\n")
+  cat("    Control firms:", uniqueN(es_df[is_treated == 0, firm]), "\n")
+
+  cat("\n  By Mentor Source Sector (for heterogeneity analysis):\n")
+  cat("    Treated by HIGH-complexity mentor:",
+      format(sum(es_df$is_treated == 1 & es_df$mentor_from_high_complexity == 1, na.rm=TRUE), big.mark=","), "\n")
+  cat("    Treated by LOW-complexity mentor:",
+      format(sum(es_df$is_treated == 1 & es_df$mentor_from_high_complexity == 0, na.rm=TRUE), big.mark=","), "\n")
+
+  cat("\nColumn classes (should be atomic):\n")
+  print(sapply(es_df[, .(year, lwage, rel_time, event_year, event_year_sa, is_treated, mentor_from_high_complexity)],
+               function(x) paste(class(x), collapse=",")))
+
+  cat("\nDistribution of relative time:\n")
+  print(table(es_df$rel_time, useNA = "ifany"))
+
+  # Set fy to NULL to signal STANDARD_MODE in regression chunk
+  fy <- NULL
+}
+
+# Post-processing differs by mode
+if (!LOW_MEMORY_MODE && !is.null(es_df)) {
+  # Standard mode: create compact IDs for es_df
+  es_df[, worker_id := .GRP, by = worker]
+  es_df[, firm_id := .GRP, by = firm]
+  cat("\nCreated compact integer IDs: worker_id, firm_id\n")
+
+  # Same for any-link (if exists)
+  if (!is.null(es_df_any) && nrow(es_df_any) > 0) {
+    es_df_any[, worker_id_any := .GRP, by = worker]
+    es_df_any[, firm_id_any := .GRP, by = firm]
+    cat("Created compact integer IDs for any-link: worker_id_any, firm_id_any\n")
+  }
+
+  # Save ID maps before dropping string columns
+  dir.create(paste0(OUTPUT_PATH, "id_maps/"), showWarnings = FALSE)
+
+  worker_map <- unique(es_df[, .(worker_id, worker)])
+  firm_map   <- unique(es_df[, .(firm_id, firm)])
+
+  saveRDS(worker_map, paste0(OUTPUT_PATH, "id_maps/worker_id_map.rds"), compress = "xz")
+  saveRDS(firm_map,   paste0(OUTPUT_PATH, "id_maps/firm_id_map.rds"), compress = "xz")
+
+  if (!is.null(es_df_any) && nrow(es_df_any) > 0) {
+    worker_map_any <- unique(es_df_any[, .(worker_id_any, worker)])
+    firm_map_any   <- unique(es_df_any[, .(firm_id_any, firm)])
+
+    saveRDS(worker_map_any, paste0(OUTPUT_PATH, "id_maps/worker_id_any_map.rds"), compress = "xz")
+    saveRDS(firm_map_any,   paste0(OUTPUT_PATH, "id_maps/firm_id_any_map.rds"), compress = "xz")
+    cat("Saved Any-Link ID maps\n")
+
+    rm(worker_map_any, firm_map_any)
+  }
+
+  rm(worker_map, firm_map)
+
+  # Save checkpoints (gzip) for re-running regression
+  saveRDS(es_df, paste0(OUTPUT_PATH, "checkpoint_es_df.rds"), compress = "gzip")
+  cat("Saved es_df checkpoint:", format(nrow(es_df), big.mark=","), "rows\n")
+
+  if (!is.null(es_df_any) && nrow(es_df_any) > 0) {
+    saveRDS(es_df_any, paste0(OUTPUT_PATH, "checkpoint_es_df_any.rds"), compress = "gzip")
+    cat("Saved es_df_any checkpoint:", format(nrow(es_df_any), big.mark=","), "rows\n")
+  }
+
+  cat("\n=== CHECKPOINT SAVED (STANDARD MODE) ===\n")
+} else {
+  # LOW_MEMORY_MODE: fy already saved, just clean up
+  cat("\n=== LOW_MEMORY_MODE: fy already built, skipping es_df processing ===\n")
+}
+
+# Save firm-level sector mapping before df cleanup
+if (exists("df") && is.data.frame(df)) {
+  sector_cols <- intersect(c("ateco_division", "high_complexity_sector"), names(df))
+
+  if (length(sector_cols) > 0 && "firm_i" %in% names(df)) {
+    cat("\n=== Saving firm sector mapping ===\n")
+
+    # Get modal sector per firm (most common value across years)
+    firm_sector_map <- df[, c("firm_i", sector_cols), with = FALSE]
+
+    # For each sector column, get modal value per firm
+    if ("ateco_division" %in% sector_cols) {
+      ateco_modal <- firm_sector_map[!is.na(ateco_division),
+                                     .N,
+                                     by = .(firm_i, ateco_division)][
+                                       order(firm_i, -N),
+                                       .SD[1],
+                                       by = firm_i][, .(firm_i, ateco_division)]
+    } else {
+      ateco_modal <- NULL
+    }
+
+    if ("high_complexity_sector" %in% sector_cols) {
+      complex_modal <- firm_sector_map[!is.na(high_complexity_sector),
+                                       .N,
+                                       by = .(firm_i, high_complexity_sector)][
+                                         order(firm_i, -N),
+                                         .SD[1],
+                                         by = firm_i][, .(firm_i, high_complexity_sector)]
+    } else {
+      complex_modal <- NULL
+    }
+
+    # Combine
+    if (!is.null(ateco_modal) && !is.null(complex_modal)) {
+      firm_sector_final <- merge(ateco_modal, complex_modal, by = "firm_i", all = TRUE)
+    } else if (!is.null(ateco_modal)) {
+      firm_sector_final <- ateco_modal
+    } else if (!is.null(complex_modal)) {
+      firm_sector_final <- complex_modal
+    } else {
+      firm_sector_final <- NULL
+    }
+
+    # Rename firm_i to firm_id for consistency with fy dataset
+    if (!is.null(firm_sector_final)) {
+      setnames(firm_sector_final, "firm_i", "firm_id")
+      saveRDS(firm_sector_final, file = paste0(OUTPUT_PATH, "firm_sector_mapping.rds"))
+      cat("Saved firm sector mapping:", format(nrow(firm_sector_final), big.mark=","), "firms\n")
+      cat("  Columns:", paste(names(firm_sector_final), collapse = ", "), "\n")
+    }
+
+    rm(firm_sector_map, ateco_modal, complex_modal, firm_sector_final)
+    gc()
+  } else {
+    cat("\n=== No sector columns found in df, skipping sector mapping ===\n")
+  }
+}
+
+# Free df before event study estimation
+if (exists("df")) {
+  rm(df)
+  cat("Freed df from memory before event study\n")
+}
+gc()
+
+```
+
+
+
+
+## Estimate Event Study
+
+```{r event-study-regression, message=FALSE, warning=FALSE}
+# Restore checkpoints for LOW_MEMORY_MODE or STANDARD mode
+if (!exists("LOW_MEMORY_MODE")) {
+  LOW_MEMORY_MODE <- FALSE  # Default to standard mode if not defined
+}
+
+# Check if fy already exists (from LOW_MEMORY_MODE)
+fy_exists <- exists("fy") && !is.null(fy) && nrow(fy) > 0
+
+if (LOW_MEMORY_MODE || fy_exists) {
+  # LOW_MEMORY_MODE: fy was built directly, try to restore if not in memory
+  if (!fy_exists) {
+    fy_path <- paste0(OUTPUT_PATH, "checkpoint_fy_direct.rds")
+    if (file.exists(fy_path)) {
+      fy <- readRDS(fy_path)
+      setDT(fy)
+      cat("=== RESTORED fy from LOW_MEMORY_MODE checkpoint ===\n")
+      cat("  Rows:", format(nrow(fy), big.mark=","), "\n")
+    } else {
+      stop("fy not found in memory or on disk. Run 'event-study-sample' chunk first.")
+    }
+  }
+  es_df <- NULL
+  es_df_any <- NULL
+  cat("LOW_MEMORY_MODE: Using pre-built fy dataset\n")
+
+} else {
+  # STANDARD MODE: Build fy from es_df
+  if (!exists("es_df") || is.null(es_df) || nrow(es_df) == 0) {
+    es_df_path <- paste0(OUTPUT_PATH, "checkpoint_es_df.rds")
+    if (file.exists(es_df_path)) {
+      es_df <- readRDS(es_df_path)
+      setDT(es_df)
+      cat("=== RESTORED es_df from checkpoint ===\n")
+      cat("  Rows:", format(nrow(es_df), big.mark=","), "\n")
+    } else {
+      stop("es_df not found in memory or on disk. Run 'event-study-sample' chunk first.")
+    }
+  }
+
+  if (!exists("es_df_any") || is.null(es_df_any)) {
+    es_df_any_path <- paste0(OUTPUT_PATH, "checkpoint_es_df_any.rds")
+    if (file.exists(es_df_any_path)) {
+      es_df_any <- readRDS(es_df_any_path)
+      setDT(es_df_any)
+      cat("=== RESTORED es_df_any from checkpoint ===\n")
+      cat("  Rows:", format(nrow(es_df_any), big.mark=","), "\n")
+    } else {
+      es_df_any <- NULL
+      cat("No any-link checkpoint found; es_df_any = NULL\n")
+    }
+  }
+}
+
+# Main event study and heterogeneity (firm + year FE)
+
+# Determine if we have enough data to run
+has_data <- (exists("fy") && !is.null(fy) && nrow(fy) > 100) ||
+            (exists("es_df") && !is.null(es_df) && nrow(es_df) > 100)
+
+if (has_data) {
+
+  # -------------------------------------------------------------------------
+  # Build fy from es_df if not already built (STANDARD MODE)
+  # -------------------------------------------------------------------------
+  if (!exists("fy") || is.null(fy) || nrow(fy) == 0) {
+    tic("Building fy from es_df (STANDARD MODE)...")
+
+    if (!("worker_id" %in% names(es_df))) {
+      es_df[, worker_id := .GRP, by = worker]
+    }
+    if (!("firm_id" %in% names(es_df))) {
+      es_df[, firm_id := .GRP, by = firm]
+    }
+
+    # ============================================================================
+    # MEMORY FIX: Drop string columns (worker, firm) to reduce RAM pressure
+    # ============================================================================
+    cols_to_drop <- intersect(c("worker", "firm"), names(es_df))
+    if (length(cols_to_drop) > 0) {
+      es_df[, (cols_to_drop) := NULL]
+      gc()
+      cat("Dropped worker/firm string columns from es_df to save memory\n")
+    }
+
+    # Keep only what the regression needs
+    keep_cols <- intersect(
+      c("lwage", "year", "event_year_sa", "worker_id", "firm_id", "is_treated", "rel_time", "mentor_from_high_complexity"),
+      names(es_df)
+    )
+    es_df <- es_df[, ..keep_cols]
+
+    # Ensure compact atomic types
+    es_df[, lwage := as.numeric(lwage)]
+    es_df[, year := as.integer(year)]
+    es_df[, event_year_sa := as.integer(event_year_sa)]
+    es_df[, worker_id := as.integer(worker_id)]
+    es_df[, firm_id := as.integer(firm_id)]
+
+    gc()
+
+    # Build fy
+    fy <- es_df[, .(
+      mean_lwage = mean(lwage, na.rm = TRUE),
+      n_workers = .N,
+      event_year_sa = event_year_sa[1L],
+      is_treated = max(is_treated, na.rm = TRUE),
+      mentor_from_high_complexity = {
+        if (max(is_treated, na.rm = TRUE) == 1L) {
+          x <- mentor_from_high_complexity
+          if (all(is.na(x))) NA_integer_ else max(x, na.rm = TRUE)
+        } else {
+          NA_integer_
+        }
+      }
+    ), by = .(firm_id, year)]
+
+    toc()
+  }
+
+  # Avoid multithread memory spikes on big sunab designs
+  fixest::setFixest_nthreads(1)
+
+  # -------------------------------------------------------------------------
+  # Model 1: Firm-year Event Study (MAIN, always runnable)
+  # -------------------------------------------------------------------------
+  tic("Estimating firm-year pooled event study (main)...")
+
+  # ============================================================================
+  # Check relative period support before sunab
+  # ============================================================================
+  never_treated_year <- max(fy$event_year_sa, na.rm = TRUE)
+  available_rel <- sort(unique(fy[event_year_sa != never_treated_year, year - event_year_sa]))
+  cat("Available relative periods in treated:", paste(available_rel, collapse=", "), "\n")
+
+  if (!(-3 %in% available_rel)) {
+    warning("Period -3 not found in data; bin.rel may fail")
+  }
+
+  fixest::setFixest_nthreads(1)
+
+  fy_model <- feols(
+    mean_lwage ~ sunab(event_year_sa, year, ref.p = -1, bin.rel = list("<=-3" = -3, ">=3" = 3:4)) | firm_id + year,
+    vcov = ~firm_id,
+    weights = ~n_workers,
+    data = fy,
+    mem.clean = TRUE,
+    lean = TRUE
+  )
+
+  toc()
+
+  cat("\n========================================\n")
+  cat("MODEL 1 (MAIN): FIRM-YEAR EVENT STUDY\n")
+  cat("Outcome: mean(lwage) among incumbents\n")
+  cat("Specification: mean_lwage ~ sunab() | firm_id + year, cluster=firm_id, weights=n_workers\n\n")
+
+  agg_period_fy <- aggregate(fy_model, "(year)::(<=-3|>=3|-?[[:digit:]]+)")
+  print(agg_period_fy)
+
+  agg_att_fy <- aggregate(fy_model, "att")
+  cat("\nOverall ATT (firm-year):\n")
+  print(agg_att_fy)
+
+  # Pre-trends diagnostic: manual Wald on agg_period_fy pre-event rows
+  tryCatch({
+    # agg_period_fy is a matrix; extract pre-event rows by name
+    pre_rows <- intersect(rownames(agg_period_fy), c("year::<=-3", "year::-2"))
+
+    cat("\n--- PRE-TRENDS DIAGNOSTIC ---\n")
+    if (length(pre_rows) == 0) {
+      cat("No pre-event coefficients available in agg_period_fy.\n")
+    } else {
+      cat("Testing H0: all pre-event coefficients = 0\n")
+      cat("Pre-event terms:", paste(pre_rows, collapse = ", "), "\n")
+
+      b  <- agg_period_fy[pre_rows, "Estimate"]
+      se <- agg_period_fy[pre_rows, "Std. Error"]
+
+      # Wald approximation assumes independence (conservative)
+      stat <- sum((b/se)^2)
+      df_w <- length(pre_rows)
+      pval <- pchisq(stat, df = df_w, lower.tail = FALSE)
+
+      cat(sprintf("Wald chi2(%d) = %.4f, p-value = %.4g\n", df_w, stat, pval))
+      cat("(Note: assumes independence between coefficients - conservative test)\n")
+
+      # Report individual pre-event coefficients
+      cat("\nIndividual pre-event coefficients:\n")
+      for (r in pre_rows) {
+        cat(sprintf("  %s: %.4f (SE %.4f, p=%.4f)\n", 
+            r, agg_period_fy[r, "Estimate"], 
+            agg_period_fy[r, "Std. Error"], 
+            agg_period_fy[r, "Pr(>|t|)"]))
+      }
+
+      if (pval > 0.10) {
+        cat("\nInterpretation: PASS (p > 0.10) - no evidence of pre-trends.\n")
+      } else if (pval > 0.05) {
+        cat("\nInterpretation: MARGINAL (0.05 < p < 0.10) - weak evidence of pre-trends.\n")
+        cat("Consider discussing this in robustness section.\n")
+      } else {
+        cat("\nInterpretation: CAUTION (p < 0.05) - significant pre-trends.\n")
+        cat("This may indicate violation of parallel trends assumption.\n")
+        cat("Consider: placebo tests, alternative event definitions, or bounding exercises.\n")
+      }
+    }
+  }, error = function(e) {
+    cat("\nPre-trends diagnostic failed:", conditionMessage(e), "\n")
+  })
+
+  # Save Table 6: Main ATT
+  tab_att_main <- data.frame(term=rownames(agg_att_fy), agg_att_fy, row.names=NULL)
+  save_csv(tab_att_main, "tab06_main_att.csv")
+
+  # Save Table 7: Event study coefficients
+  tab_es_main <- data.frame(period=rownames(agg_period_fy), agg_period_fy, row.names=NULL)
+  save_csv(tab_es_main, "tab07_main_eventstudy_coeffs.csv")
+
+  # Save Table 8: Pre-trend coefficients (for easy reference)
+  pre_rows <- intersect(rownames(agg_period_fy), c("year::<=-3", "year::-2"))
+  if (length(pre_rows) > 0) {
+    tab_pre_main <- tab_es_main[tab_es_main$period %in% pre_rows, ]
+    save_csv(tab_pre_main, "tab08_pretrend_coeffs.csv")
+  }
+
+  # Persist pooled firm-year model, then free memory
+  saveRDS(fy_model, file = paste0(OUTPUT_PATH, "fy_model_pooled.rds"), compress = "xz")
+
+  # Diagnostic: treated counts by relative time
+  if (!is.null(es_df) && nrow(es_df) > 0 && "rel_time" %in% names(es_df)) {
+    cat("\n--- DIAGNOSTIC: Treated observations by relative time (worker-year counts) ---\n")
+    print(table(es_df[is_treated == 1, rel_time], useNA = "ifany"))
+  } else if (!is.null(fy) && "event_year_sa" %in% names(fy)) {
+    # LOW_MEMORY_MODE: Show firm-year counts by relative time
+    cat("\n--- DIAGNOSTIC: Treated firm-years by relative time ---\n")
+    fy[, rel_time_diag := year - event_year_sa]
+    print(table(fy[is_treated == 1, rel_time_diag], useNA = "ifany"))
+    fy[, rel_time_diag := NULL]
+  }
+
+  # Prep for heterogeneity (drop es_df if needed)
+  if (!is.null(es_df) && nrow(es_df) > 0) {
+    # STANDARD MODE: Extract heterogeneity info from es_df
+    es_df_het <- es_df[, .(firm_id, is_treated, mentor_from_high_complexity)]
+    rm(es_df)
+    gc()
+    cat("Freed es_df after diagnostic\n")
+  } else {
+    # LOW_MEMORY_MODE: Use fy directly for heterogeneity
+    es_df_het <- NULL
+    cat("LOW_MEMORY_MODE: Using fy directly for heterogeneity\n")
+  }
+
+  # Optional robustness: worker-year event study (may OOM)
+  RUN_WORKER_YEAR_ES <- FALSE
+  if (RUN_WORKER_YEAR_ES) {
+    cat("\n[ROBUSTNESS] Attempting worker-year event study...\n")
+    wy_ok <- TRUE
+    tryCatch({
+      es_model <- feols(
+        lwage ~ sunab(event_year_sa, year, ref.p = -1, bin.rel = list("<=-3" = -3, ">=3" = 3:4)) | worker_id + year,
+        vcov = ~firm_id,
+        data = es_df,
+        fixef.rm = "singleton",
+        mem.clean = TRUE,
+        lean = TRUE
+      )
+      cat("\nOverall ATT (worker-year):\n")
+      print(aggregate(es_model, "att"))
+    }, error = function(e) {
+      wy_ok <<- FALSE
+      cat("Worker-year ES failed (likely OOM): ", conditionMessage(e), "\n", sep = "")
+    })
+  }
+
+  # Keep fy alive for firm-year heterogeneity below
+  rm(fy_model, agg_period_fy, agg_att_fy)
+  gc()
+  
+  # Model 2: heterogeneity by mentor source sector (firm-year)
+
+  cat("\n\n========================================\n")
+  cat("MODEL 2: HETEROGENEITY BY SECTOR COMPLEXITY (FIRM-YEAR)\n")
+
+  # Firm-level grouping: treated flag + mentor complexity (treated firms only)
+  # In LOW_MEMORY_MODE, fy already has is_treated and mentor_from_high_complexity
+  if (!is.null(es_df_het) && nrow(es_df_het) > 0) {
+    # STANDARD MODE: Use es_df_het
+    firm_grp <- es_df_het[, .(
+      is_treated_firm = max(is_treated, na.rm = TRUE),
+      mentor_high = {
+        if (max(is_treated, na.rm = TRUE) == 1L) {
+          x <- mentor_from_high_complexity
+          if (all(is.na(x))) NA_integer_ else max(x, na.rm = TRUE)
+        } else {
+          NA_integer_
+        }
+      }
+    ), by = firm_id]
+    rm(es_df_het)
+    gc()
+  } else {
+    # LOW_MEMORY_MODE: use fy directly (firm_id renamed from firm_i)
+    firm_grp <- fy[, .(
+      is_treated_firm = max(is_treated, na.rm = TRUE),
+      mentor_high = {
+        if (max(is_treated, na.rm = TRUE) == 1L) {
+          x <- mentor_from_high_complexity
+          if (all(is.na(x))) NA_integer_ else max(x, na.rm = TRUE)
+        } else {
+          NA_integer_
+        }
+      }
+    ), by = firm_id]
+    cat("Built firm_grp from fy (LOW_MEMORY_MODE)\n")
+  }
+
+  controls <- firm_grp[is_treated_firm == 0L, firm_id]
+  high_f   <- firm_grp[mentor_high == 1L, firm_id]
+  low_f    <- firm_grp[mentor_high == 0L, firm_id]
+
+  fy_high <- fy[firm_id %in% c(controls, high_f)]
+  fy_low  <- fy[firm_id %in% c(controls, low_f)]
+
+  cat("Firm-years (high spec):", nrow(fy_high), "\n")
+  cat("Firm-years (low spec):", nrow(fy_low), "\n")
+
+  fixest::setFixest_nthreads(1)
+
+  tic("Estimating firm-year heterogeneity...")
+
+  # Optional: subsample control firms to reduce RAM
+  CONTROL_FIRMS_MAX <- 50000L
+  set.seed(12345)
+
+  controls_s <- controls
+  if (length(controls) > CONTROL_FIRMS_MAX) {
+    controls_s <- sample(controls, size = CONTROL_FIRMS_MAX)
+  }
+
+  fy_small <- fy[, .(firm_id, year, mean_lwage, n_workers, event_year_sa)]
+  fy_high <- fy_small[firm_id %in% c(controls_s, high_f)]
+  fy_low  <- fy_small[firm_id %in% c(controls_s, low_f)]
+
+  fy_model_high <- feols(
+    mean_lwage ~ sunab(event_year_sa, year, ref.p = -1, bin.rel = list("<=-3" = -3, ">=3" = 3:4)) | firm_id + year,
+    vcov = ~firm_id,
+    weights = ~n_workers,
+    data = fy_high,
+    lean = TRUE,
+    mem.clean = TRUE
+  )
+
+  fy_model_low <- feols(
+    mean_lwage ~ sunab(event_year_sa, year, ref.p = -1, bin.rel = list("<=-3" = -3, ">=3" = 3:4)) | firm_id + year,
+    vcov = ~firm_id,
+    weights = ~n_workers,
+    data = fy_low,
+    lean = TRUE,
+    mem.clean = TRUE
+  )
+
+  toc()
+
+  cat("\n--- Firm-Year ATT: HIGH-Complexity Mentors ---\n")
+  agg_att_high <- aggregate(fy_model_high, "att")
+  print(agg_att_high)
+
+  cat("\n--- Firm-Year ATT: LOW-Complexity Mentors ---\n")
+  agg_att_low <- aggregate(fy_model_low, "att")
+  print(agg_att_low)
+
+  # Robust extraction: aggregate("att") returns a matrix/data.frame
+  att_high <- as.numeric(agg_att_high["ATT", "Estimate"])
+  se_high  <- as.numeric(agg_att_high["ATT", "Std. Error"])
+  att_low  <- as.numeric(agg_att_low["ATT", "Estimate"])
+  se_low   <- as.numeric(agg_att_low["ATT", "Std. Error"])
+
+  diff_hl <- att_high - att_low
+  # Conservative SE (assumes independence; controls are shared so this is approximate)
+  se_diff_hl <- sqrt(se_high^2 + se_low^2)
+
+  cat("\nATT (High-Complexity Mentors):", round(att_high, 4), " (SE ", round(se_high, 4), ")\n", sep = "")
+  cat("ATT (Low-Complexity Mentors):", round(att_low, 4), " (SE ", round(se_low, 4), ")\n", sep = "")
+  cat("Difference (High - Low):", round(diff_hl, 4), " (SE approx ", round(se_diff_hl, 4), ")\n", sep = "")
+
+  # Save Table 10: Heterogeneity ATT levels
+  tab_hl <- rbind(
+    data.frame(group="High", term=rownames(agg_att_high), agg_att_high, row.names=NULL),
+    data.frame(group="Low",  term=rownames(agg_att_low),  agg_att_low,  row.names=NULL)
+  )
+  save_csv(tab_hl, "tab10_heterogeneity_att_levels.csv")
+
+  # Note: high/low models share controls; diff SE is conservative
+  cat("\nNOTA METODOLÓGICA: O teste High-Low usa dois modelos separados com controles\n")
+  cat("shared. The SE of the difference assumes independence, which is conservative\n")
+  cat("but approximate. For formal test, we use single model below.\n")
+
+  # Proper heterogeneity inference accounts for shared controls (Cov > 0)
+
+  cat("\n=== PROPER HETEROGENEITY INFERENCE ===\n")
+  cat("Accounting for shared control group structure\n\n")
+
+  # Calculate SE bounds based on correlation between estimates
+  # Lower bound: Perfect positive correlation (ρ = 1)
+  se_diff_lower <- abs(se_high - se_low)
+
+  # Upper bound: Independence (ρ = 0) - this is our conservative estimate
+  se_diff_upper <- se_diff_hl  # Already calculated above
+
+  # Reasonable estimate: Assume correlation ρ ≈ 0.7
+  # This reflects that ~70% of firms are shared controls (50k controls / ~70k total)
+  # Correlation formula: Cov(high, low) = ρ × se_high × se_low
+  rho_est <- 0.7
+  cov_est <- rho_est * se_high * se_low
+  se_diff_est <- sqrt(se_high^2 + se_low^2 - 2 * cov_est)
+
+  # Statistical inference with different SE estimates
+  t_stat_conservative <- diff_hl / se_diff_upper
+  t_stat_estimated <- diff_hl / se_diff_est
+  t_stat_lower_bound <- diff_hl / se_diff_lower
+
+  # Two-sided p-values (using normal approximation for large samples)
+  p_val_conservative <- 2 * pnorm(-abs(t_stat_conservative))
+  p_val_estimated <- 2 * pnorm(-abs(t_stat_estimated))
+
+  # Report results
+  cat(sprintf("High-Low Difference: %.4f (%.1f%% of low effect)\n\n",
+              diff_hl, 100 * diff_hl / att_low))
+
+  cat("Standard Error Estimates (HEURISTIC - for intuition only):\n")
+  cat(sprintf("  Conservative (assumes independence, ρ=0): %.4f\n", se_diff_upper))
+  cat(sprintf("    → t = %.2f, p = %.3f\n", t_stat_conservative, p_val_conservative))
+
+  cat(sprintf("  Estimated (assumes ρ=0.7): %.4f\n", se_diff_est))
+  cat(sprintf("    → t = %.2f, p = %.3f\n", t_stat_estimated, p_val_estimated))
+
+  cat(sprintf("  Lower bound (ρ=1): %.4f\n", se_diff_lower))
+  cat(sprintf("    → t = %.2f\n\n", t_stat_lower_bound))
+
+  # Note on heuristic bounds
+  cat("\nNOTE: The above SE estimates are HEURISTIC bounds based on assumed\n")
+  cat("correlation ρ. They provide intuition about the range of possible SEs\n")
+  cat("but should NOT be used for formal inference.\n")
+  cat("\nFORMAL TEST: See combined model below for exact SE and p-value using\n")
+  cat("the full variance-covariance matrix.\n")
+
+  # ============================================================================
+  # COMBINED MODEL: Formal High vs Low test (with binned dynamics)
+  # ============================================================================
+  # IMPORTANT: Use a more aggressive control subsample to avoid OOM.
+  # sunab() always creates cohort×rel_time interactions; att=TRUE only changes
+  # aggregation defaults, not estimation. We use bin.rel to limit dimensions
+  # and aggregate manually to get exact SE for ATT_low, ATT_diff, and ATT_high.
+  # ============================================================================
+
+  cat("\n--- COMBINED MODEL (formal test with binned dynamics) ---\n")
+
+  # Control subsampling: Trade-off between precision and memory
+  # - Set to Inf to use ALL controls (better SEs, but may OOM on large datasets)
+  # - Set to lower value (e.g., 10000) if running into memory issues
+  # - With current optimizations (LOW_MEMORY_MODE, lean=TRUE, binning), larger
+  #   values should work. Start with Inf; reduce only if OOM occurs.
+  CONTROL_FIRMS_MAX_COMB <- Inf  # Use all controls by default
+
+  set.seed(12345)
+  controls_s2 <- controls
+
+  if (is.finite(CONTROL_FIRMS_MAX_COMB) && length(controls) > CONTROL_FIRMS_MAX_COMB) {
+    controls_s2 <- sample(controls, size = CONTROL_FIRMS_MAX_COMB)
+    cat("Subsampled controls for combined model:", CONTROL_FIRMS_MAX_COMB,
+        "out of", length(controls), "\n")
+  } else {
+    cat("Using all", length(controls), "control firms for combined model\n")
+  }
+
+  fy_comb <- fy_small[firm_id %in% c(controls_s2, high_f, low_f)]
+  fy_comb[, mentor_high_flag := as.integer(firm_id %in% high_f)]
+  # Ensure no NA in mentor_high_flag (controls should be 0)
+  fy_comb[is.na(mentor_high_flag), mentor_high_flag := 0L]
+  fy_comb <- fy_comb[, .(firm_id, year, mean_lwage, n_workers, event_year_sa, mentor_high_flag)]
+  gc()
+
+  # Use same binning as main model to keep memory stable
+  fixest::setFixest_nthreads(1)
+
+  tryCatch({
+    cat("\n--- COMBINED MODEL (formal High vs Low, exact diff SE) ---\n")
+
+    # 1) Estimate combined without att=TRUE (more predictable)
+    fy_model_combined <- feols(
+      mean_lwage ~
+        sunab(event_year_sa, year, ref.p = -1, bin.rel = list("<=-3" = -3, ">=3" = 3:4)) +
+        sunab(event_year_sa, year, ref.p = -1, bin.rel = list("<=-3" = -3, ">=3" = 3:4)) : mentor_high_flag |
+        firm_id + year,
+      vcov    = ~firm_id,
+      weights = ~n_workers,
+      data    = fy_comb,
+      mem.clean = TRUE,
+      lean      = TRUE
+    )
+
+    # 2) ATT of Low group (baseline) via native keyword
+    agg_att <- aggregate(fy_model_combined, "att")
+    cat("\nATT aggregation (baseline):\n")
+    print(agg_att)
+
+    if (!("ATT" %in% rownames(agg_att))) {
+      stop("aggregate(model, 'att') did not return row 'ATT'.")
+    }
+
+    att_low <- as.numeric(agg_att["ATT", "Estimate"])
+    se_low  <- as.numeric(agg_att["ATT", "Std. Error"])
+
+    # 3) High-Low differential: aggregate ONLY interacted POST terms
+    # CRITICAL: pattern WITHOUT parentheses (otherwise fixest creates ATT_diff::... rows)
+    # Covers 0/1/2 with and without cohort, and >=3 always with cohort
+    pat_post_inter_no_parens <- paste(
+      "^year::0:cohort::[0-9]{4}:mentor_high_flag$",
+      "^year::1:cohort::[0-9]{4}:mentor_high_flag$",
+      "^year::2:cohort::[0-9]{4}:mentor_high_flag$",
+      "^year::0:mentor_high_flag$",
+      "^year::1:mentor_high_flag$",
+      "^year::2:mentor_high_flag$",
+      "^year::>=3:cohort::[0-9]{4}:mentor_high_flag$",
+      sep = "|"
+    )
+
+    cat("\nAggregating interaction terms (High-Low differential):\n")
+    cat("Pattern (no parentheses):\n")
+    cat(" ", pat_post_inter_no_parens, "\n")
+
+    agg_diff <- aggregate(fy_model_combined, c("ATT_diff" = pat_post_inter_no_parens))
+    cat("\nATT_diff aggregation result:\n")
+    print(agg_diff)
+
+    if (!("ATT_diff" %in% rownames(agg_diff))) {
+      cat("\n[ERROR] ATT_diff not found in result.\n")
+      cat("Available rows:\n")
+      print(rownames(agg_diff))
+      cat("If you see rows like 'ATT_diff::...', the regex still has parentheses.\n")
+      stop("ATT_diff aggregation failed")
+    }
+
+    diff_hl <- as.numeric(agg_diff["ATT_diff", "Estimate"])
+    se_diff <- as.numeric(agg_diff["ATT_diff", "Std. Error"])
+    p_diff  <- as.numeric(agg_diff["ATT_diff", "Pr(>|t|)"])
+
+    cat("\n=== FORMAL TEST (combined model) ===\n")
+    cat(sprintf("ATT low-complexity: %.4f (SE %.4f)\n", att_low, se_low))
+    cat(sprintf("High - Low:         %.4f (SE %.4f), p = %.5f\n", diff_hl, se_diff, p_diff))
+
+    # For High level, use separate models (already computed above)
+    # Point estimate only from combined:
+    att_high_implied <- att_low + diff_hl
+    cat(sprintf("Implied ATT high (point only): %.4f\n", att_high_implied))
+
+    cat("\nNote: Use separate models (high/low) for ATT levels with SEs.\n")
+    cat("      The combined model provides exact inference for the DIFFERENCE.\n")
+
+    # Save Table 11: Heterogeneity formal test (High - Low difference)
+    tab_diff <- data.frame(
+      contrast="High - Low",
+      diff=diff_hl,
+      se=se_diff,
+      p=p_diff
+    )
+    save_csv(tab_diff, "tab11_heterogeneity_diff_formal.csv")
+
+    rm(fy_model_combined)
+  }, error = function(e) {
+    cat("\n[COMBINED MODEL ERROR]:", conditionMessage(e), "\n")
+    cat("If this still OOMs, reduce CONTROL_FIRMS_MAX_COMB to 5000 or 2000.\n")
+  })
+
+  rm(fy_comb)
+  gc()
+
+  # Save heterogeneity models and data for plot reload
+  saveRDS(fy_model_high, paste0(OUTPUT_PATH, "fy_model_high.rds"), compress = "xz")
+  saveRDS(fy_model_low,  paste0(OUTPUT_PATH, "fy_model_low.rds"),  compress = "xz")
+  saveRDS(fy_high, paste0(OUTPUT_PATH, "fy_high_data.rds"), compress = "xz")
+  saveRDS(fy_low,  paste0(OUTPUT_PATH, "fy_low_data.rds"),  compress = "xz")
+
+  rm(firm_grp, controls, high_f, low_f, fy_high, fy_low)
+  gc()
+
+  # Robustness: any-link event study (firm-year aggregation to avoid OOM)
+  if (!is.null(es_df_any) && nrow(es_df_any) > 100) {
+    tic("Preparing any-link event study data (firm-year aggregation)...")
+
+    # Compact integer IDs to reduce memory (HW2 approach) - may already exist
+    if (!("worker_id_any" %in% names(es_df_any))) {
+      es_df_any[, worker_id_any := .GRP, by = worker]
+    }
+    if (!("firm_id_any" %in% names(es_df_any))) {
+      es_df_any[, firm_id_any := .GRP, by = firm]
+    }
+
+    # Drop string columns to reduce RAM pressure
+    cols_to_drop_any <- intersect(c("worker", "firm"), names(es_df_any))
+    if (length(cols_to_drop_any) > 0) {
+      es_df_any[, (cols_to_drop_any) := NULL]
+      gc()
+      cat("Dropped worker/firm string columns from es_df_any to save memory\n")
+    }
+
+    # Collapse to firm-year level (like main model)
+    fy_any <- es_df_any[, .(
+      mean_lwage = mean(lwage, na.rm = TRUE),
+      n_workers  = .N,
+      event_year_any_sa = event_year_any_sa[1L]
+    ), by = .(firm_id_any, year)]
+
+    # Free es_df_any immediately after aggregation
+    cat("\n--- Any-Link Treated Observations by Rel Time (before aggregation) ---\n")
+    rel_time_any_counts <- table(es_df_any[is_treated_any == 1, rel_time_any], useNA = "ifany")
+    print(rel_time_any_counts)
+
+    rm(es_df_any)
+    gc()
+
+    toc()
+
+    tic("Estimating any-link event study (firm-year)...")
+
+    # Single-threaded to reduce memory spikes
+    fixest::setFixest_nthreads(1)
+
+    es_model_any <- feols(
+      mean_lwage ~ sunab(event_year_any_sa, year, ref.p = -1, bin.rel = list("<=-3" = -3, ">=3" = 3:4)) | firm_id_any + year,
+      vcov = ~firm_id_any,
+      weights = ~n_workers,
+      data = fy_any,
+      mem.clean = TRUE,
+      lean = TRUE
+    )
+
+    toc()
+
+    cat("\n========================================\n")
+    cat("ROBUSTNESS: ANY-LINK EVENT STUDY (FIRM-YEAR)\n")
+    cat("Definition: mentor has >=", MIN_DAYS_DEST, "days at destination (any job)\n")
+    cat("Specification: mean_lwage ~ sunab() | firm_id_any + year, cluster=firm_id_any, weights=n_workers\n\n")
+
+    agg_any_period <- aggregate(es_model_any, "(year)::(<=-3|>=3|-?[[:digit:]]+)")
+    print(agg_any_period)
+
+    agg_any <- aggregate(es_model_any, "att")
+    cat("\nOverall ATT (any-link, firm-year):\n")
+    print(agg_any)
+
+    # Save Table 12: Any-link ATT
+    tab_any_att <- data.frame(term=rownames(agg_any), agg_any, row.names=NULL)
+    save_csv(tab_any_att, "tab12_anylink_att.csv")
+
+    # Save Table 13: Any-link event study coefficients
+    tab_any <- data.frame(period=rownames(agg_any_period), agg_any_period, row.names=NULL)
+    save_csv(tab_any, "tab13_anylink_coeffs.csv")
+
+    # Save model for later use
+    saveRDS(es_model_any, file = paste0(OUTPUT_PATH, "fy_model_any_link.rds"), compress = "xz")
+
+    rm(fy_any)
+    gc()
+  } else {
+    cat("\nNo sufficient data for any-link event study (robustness)\n")
+    es_model_any <- NULL
+  }
+  
+} else {
+  cat("Insufficient observations for event study\n")
+}
+```
+
+
+
+
+## Event Study Plot
+
+```{r event-study-plot, fig.width=10, fig.height=6}
+# Plot block: use firm-year models; reload from disk if needed
+
+# Reload models/data from disk so iplot works
+fy_path <- paste0(OUTPUT_PATH, "fy_model_pooled.rds")
+if (!exists("fy_model") && file.exists(fy_path)) {
+  fy_model <- readRDS(fy_path)
+  cat("Reloaded fy_model from disk\n")
+}
+
+high_path <- paste0(OUTPUT_PATH, "fy_model_high.rds")
+low_path  <- paste0(OUTPUT_PATH, "fy_model_low.rds")
+high_data_path <- paste0(OUTPUT_PATH, "fy_high_data.rds")
+low_data_path  <- paste0(OUTPUT_PATH, "fy_low_data.rds")
+
+# Reload fy_high/fy_low data before models so iplot finds them
+if (!exists("fy_high") && file.exists(high_data_path)) {
+  fy_high <- readRDS(high_data_path)
+  cat("Reloaded fy_high data from disk\n")
+}
+if (!exists("fy_low") && file.exists(low_data_path)) {
+  fy_low <- readRDS(low_data_path)
+  cat("Reloaded fy_low data from disk\n")
+}
+
+if (!exists("fy_model_high") && file.exists(high_path)) {
+  fy_model_high <- readRDS(high_path)
+  cat("Reloaded fy_model_high from disk\n")
+}
+if (!exists("fy_model_low") && file.exists(low_path)) {
+  fy_model_low <- readRDS(low_path)
+  cat("Reloaded fy_model_low from disk\n")
+}
+
+any_path <- paste0(OUTPUT_PATH, "fy_model_any_link.rds")
+if (!exists("es_model_any") && file.exists(any_path)) {
+  es_model_any <- readRDS(any_path)
+  cat("Reloaded es_model_any from disk\n")
+}
+
+# Plot 1: Pooled firm-year event study (main model)
+if (exists("fy_model") && !is.null(fy_model)) {
+  
+  iplot(
+    fy_model,
+    main = "Event Study: Effect of Mentor Arrival on Incumbent Wages (Firm-Year)",
+    xlab = "Years Relative to Mentor Arrival",
+    ylab = "Effect on Mean Log Wage",
+    ref = -1,
+    pt.join = TRUE,
+    xlim = c(-3, 4)
+  )
+  
+  # Save fig03 using save_base_png helper (saves to paths$figs)
+  save_base_png({
+    iplot(
+      fy_model,
+      main = "Event Study: Effect of Mentor Arrival on Incumbent Wages (Firm-Year)",
+      xlab = "Years Relative to Mentor Arrival",
+      ylab = "Effect on Mean Log Wage",
+      ref = -1,
+      pt.join = TRUE,
+      xlim = c(-3, 4)
+    )
+  }, "fig03_event_study_pooled.png", width = 10, height = 6, dpi = 150)
+  
+  # -------------------------------------------------------------------------
+  # Plot 2: Heterogeneous Effects by Mentor Complexity
+  # -------------------------------------------------------------------------
+  if (exists("fy_model_high") && !is.null(fy_model_high) && 
+      exists("fy_model_low") && !is.null(fy_model_low)) {
+    
+    par(mfrow = c(1, 2))
+
+    iplot(
+      fy_model_high,
+      main = "HIGH-Complexity Sector Mentors",
+      xlab = "Years Relative to Mentor Arrival",
+      ylab = "Effect on Mean Log Wage",
+      ref = -1,
+      pt.join = TRUE,
+      col = "darkblue",
+      xlim = c(-3, 4)
+    )
+
+    iplot(
+      fy_model_low,
+      main = "LOW-Complexity Sector Mentors",
+      xlab = "Years Relative to Mentor Arrival",
+      ylab = "Effect on Mean Log Wage",
+      ref = -1,
+      pt.join = TRUE,
+      col = "darkred",
+      xlim = c(-3, 4)
+    )
+    
+    par(mfrow = c(1, 1))
+    
+    # Save heterogeneity plot using save_base_png helper
+    save_base_png({
+      par(mfrow = c(1, 2))
+      iplot(fy_model_high, main = "HIGH-Complexity Mentors", xlab = "Years Relative",
+            ylab = "Effect on Mean Log Wage", ref = -1, pt.join = TRUE, col = "darkblue", xlim = c(-3, 4))
+      iplot(fy_model_low, main = "LOW-Complexity Mentors", xlab = "Years Relative",
+            ylab = "Effect on Mean Log Wage", ref = -1, pt.join = TRUE, col = "darkred", xlim = c(-3, 4))
+      par(mfrow = c(1, 1))
+    }, "fig04_event_study_heterogeneity.png", width = 12, height = 5, dpi = 150)
+  }
+
+  # -------------------------------------------------------------------------
+  # Plot 3: Any-link robustness (if available)
+  # -------------------------------------------------------------------------
+  if (exists("es_model_any") && !is.null(es_model_any)) {
+    iplot(
+      es_model_any,
+      main = paste0("Robustness: Any-Link Arrival (>=", MIN_DAYS_DEST, " days)"),
+      xlab = "Years Relative to Mentor Arrival",
+      ylab = "Effect on Mean Log Wage",
+      ref = -1,
+      pt.join = TRUE,
+      col = "darkgreen",
+      xlim = c(-3, 4)
+    )
+
+    # Save any-link plot using save_base_png helper
+    save_base_png({
+      iplot(es_model_any, main = paste0("Robustness: Any-Link (>=", MIN_DAYS_DEST, " days)"),
+            xlab = "Years Relative", ylab = "Effect on Mean Log Wage",
+            ref = -1, pt.join = TRUE, col = "darkgreen", xlim = c(-3, 4))
+    }, "fig05_event_study_any_link.png", width = 10, height = 6, dpi = 150)
+  }
+  
+} else {
+  cat("No event study model available for plotting.\n")
+  cat("Expected: fy_model (firm-year aggregation)\n")
+}
+```
+
+## Robustness: Firm-Year Level Event Study
+
+```{r firm-year-robustness, message=FALSE, warning=FALSE}
+# Robustness: firm-year event study (firm-level treatment)
+
+if (exists("es_df") && !is.null(es_df) && nrow(es_df) > 100) {
+
+  tic("Building firm-year dataset...")
+
+  # Use firm_id (string firm dropped for memory)
+
+  # Ensure never-treated sentinel exists in this scope (robust to chunk order)
+  never_treated_year <- max(es_df$year, na.rm = TRUE) + 1000L
+
+  # Sanity check: cohort must be constant within firm_id
+  check_cohort <- es_df[, .(n_cohort = uniqueN(event_year_sa)), by = firm_id]
+  if (any(check_cohort$n_cohort != 1L)) {
+    stop("ERROR: event_year_sa is not constant within firm_id for some firms. Check ES construction.")
+  }
+  rm(check_cohort)
+  gc()
+
+  # Firm-level treated flag (redundant in theory, but safe)
+  firm_treat <- es_df[, .(is_treated_firm = max(is_treated, na.rm = TRUE)), by = firm_id]
+
+  # Collapse to firm-year: mean log wage among incumbents
+  # IMPORTANT: use event_year_sa (always present) as the cohort variable.
+  firm_year_all <- es_df[, .(
+    mean_lwage = mean(lwage, na.rm = TRUE),
+    n_workers  = .N,
+    event_year_sa = event_year_sa[1L],
+    mentor_from_high_complexity = mentor_from_high_complexity[1L]
+  ), by = .(firm_id, year)]
+
+  firm_year_all <- merge(firm_year_all, firm_treat, by = "firm_id", all.x = TRUE)
+
+  # Controls: set heterogeneity flag to NA (not meaningful for never-treated)
+  firm_year_all[is_treated_firm == 0, mentor_from_high_complexity := NA_integer_]
+
+  # Optional: rel_time for reporting (skip for never-treated sentinel)
+  firm_year_all[, rel_time := fifelse(event_year_sa == never_treated_year, NA_integer_, year - event_year_sa)]
+  
+  cat("\n--- Firm-Year Dataset Summary ---\n")
+  cat("  Total firm-years:", nrow(firm_year_all), "\n")
+  cat("  Treated firm-years:", sum(firm_year_all$is_treated_firm == 1, na.rm = TRUE), "\n")
+  cat("  Control firm-years:", sum(firm_year_all$is_treated_firm == 0, na.rm = TRUE), "\n")
+  
+  toc()
+  
+  # Firm-year event study (weighted by number of incumbents)
+  tic("Estimating firm-year event study...")
+  
+  fy_model <- feols(
+    mean_lwage ~ sunab(event_year_sa, year, ref.p = -1, bin.rel = list("<=-3" = -3, ">=3" = 3:4)) | firm_id + year,
+    vcov = ~firm_id,
+    weights = ~n_workers,
+    data = firm_year_all
+  )
+  
+  toc()
+  
+  cat("\n========================================\n")
+  cat("ROBUSTNESS: FIRM-YEAR LEVEL EVENT STUDY\n")
+  cat("Specification: mean_lwage ~ sunab() | firm_id + year, weighted by n_workers, cluster=firm_id\n\n")
+  
+  agg_fy_period <- aggregate(fy_model, "(year)::(<=-3|>=3|-?[[:digit:]]+)")
+  print(agg_fy_period)
+  
+  agg_fy_att <- aggregate(fy_model, "att")
+  cat("\nFirm-Year ATT:\n")
+  print(agg_fy_att)
+
+  # Save Table 14: Firm-year robustness ATT
+  tab_fy_att <- data.frame(term=rownames(agg_fy_att), agg_fy_att, row.names=NULL)
+  save_csv(tab_fy_att, "tab14_firmyear_att.csv")
+
+  # Save Table 15: Firm-year robustness coefficients
+  tab_fy <- data.frame(period=rownames(agg_fy_period), agg_fy_period, row.names=NULL)
+  save_csv(tab_fy, "tab15_firmyear_coeffs.csv")
+
+  # Compare worker-level vs firm-year ATT
+  # ============================================================================
+  # Guard for optional objects to prevent crashes
+  # ============================================================================
+  cat("\n--- Comparison: Worker-Level vs Firm-Year ---\n")
+  if (exists("agg_att")) {
+    cat("Worker-level ATT:", round(coef(agg_att)["ATT"], 4), "\n")
+  } else {
+    cat("Worker-level ATT: [not available]\n")
+  }
+  cat("Firm-year ATT:", round(coef(agg_fy_att)["ATT"], 4), "\n")
+  
+  # Plot firm-year event study
+  iplot(
+    fy_model,
+    main = "Robustness: Firm-Year Level Event Study",
+    xlab = "Years Relative to Mentor Arrival",
+    ylab = "Effect on Mean Log Wage",
+    ref = -1,
+    pt.join = TRUE,
+    col = "darkgreen",
+    xlim = c(-3, 4)
+  )
+  
+  # Save firm-year robustness plot using save_base_png helper
+  save_base_png({
+    iplot(
+      fy_model,
+      main = "Robustness: Firm-Year Level Event Study",
+      xlab = "Years Relative to Mentor Arrival",
+      ylab = "Effect on Mean Log Wage",
+      ref = -1,
+      pt.join = TRUE,
+      col = "darkgreen",
+      xlim = c(-3, 4)
+    )
+  }, "fig06_event_study_firm_year.png", width = 10, height = 6, dpi = 150)
+  
+  rm(firm_year_all)
+  gc()
+}
+```
+
+
+# Interpretation
+
+## How to Read the Event Study Results
+
+The event study plot shows the **dynamic effect** of mentor arrival on incumbent wages:
+
+### Pre-treatment Period (t = -3 to t = -1)
+- Coefficients should be **close to zero** and statistically insignificant
+- This validates the **parallel trends assumption**
+- If pre-trends are non-zero, the causal interpretation is compromised
+
+### Post-treatment Period (t = 0 to t = 4)
+- **Positive coefficients** indicate knowledge spillovers from mentors
+- **Increasing coefficients** suggest gradual knowledge transfer
+- **Decreasing coefficients** might indicate knowledge depreciation or absorption
+
+### Expected Pattern for Knowledge Spillovers
+If the hypothesis is correct, we expect:
+1. Flat pre-trends (parallel trends validated)
+2. Jump at t=0 or gradual increase starting at t=0
+3. Persistent or growing effects over time
+
+## Heterogeneity Analysis: High vs Low Complexity Sectors
+
+The key theoretical prediction is:
+
+> **Mentors from high-complexity sectors (ATECO81 divisions 2–3: energy/mining + manufacturing)
+> should generate larger knowledge spillovers than mentors from low-complexity sectors.**
+
+### Why?
+- High-complexity sectors (machinery, chemicals, electronics, vehicles) have more 
+  transferable technical knowledge
+- Workers in these sectors develop skills applicable across industries
+- Low-complexity sectors may have less codified, less transferable knowledge
+
+### How to Interpret the Comparison
+- **ATT (High-Complexity) > ATT (Low-Complexity):** Confirms the theory
+- **Both ATTs positive:** Knowledge spillovers exist in both, but magnitude differs
+- **High positive, Low zero/negative:** Strong evidence for complexity-driven spillovers
+
+## Note on Main Firm Selection
+
+This analysis selects one "main firm" per worker-year based on days worked. This has 
+important implications:
+
+1. **Mentor arrivals are identified based on main employment.** If a mentor joins a 
+   firm with only a few days worked (not their main job that year), the arrival 
+   event may not be captured.
+
+2. **The estimand is:** "Effect on incumbent wages when an experienced mentor's 
+   PRIMARY employment shifts to the destination firm."
+
+3. **Implication:** The number of treated firms may be smaller than the true count 
+   of mentor movements. This is a conservative approach that focuses on substantive 
+   employment relationships.
+
+**Future robustness checks could:**
+
+- Use worker-firm-year panel (keeping all jobs)
+- Define mentor arrival based on ANY employment, not just main firm
+- Weight by days worked at each firm
+
+## Diagnostic Summary
+
+```{r diagnostic-summary, message=FALSE, warning=FALSE}
+# Diagnostic summary: key counts to verify fixes
+
+# Diagnostic summaries printed here; key tables saved elsewhere
+
+cat("\n--- Diagnostic Summary (compact) ---\n")
+
+# Sample flow (if available)
+if (exists("n_obs_after_cleaning")) {
+  cat("Observations after cleaning:", format(n_obs_after_cleaning, big.mark=","), "\n")
+}
+if (exists("n_obs_after_connected_set")) {
+  cat("Observations after connected set:", format(n_obs_after_connected_set, big.mark=","), "\n")
+}
+if (exists("n_obs_after_singleton")) {
+  cat("Observations after singleton removal:", format(n_obs_after_singleton, big.mark=","), "\n")
+}
+
+# Event study sample (standard mode)
+if (exists("es_df") && !is.null(es_df) && nrow(es_df) > 0) {
+  cat("Event study observations:", format(nrow(es_df), big.mark=","), "\n")
+  cat("  Treated observations:", format(sum(es_df$is_treated == 1), big.mark=","), "\n")
+  cat("  Control observations:", format(sum(es_df$is_treated == 0), big.mark=","), "\n")
+  cat("  Treated firms:", format(uniqueN(es_df[is_treated == 1, firm_id]), big.mark=","), "\n")
+  cat("  Control firms:", format(uniqueN(es_df[is_treated == 0, firm_id]), big.mark=","), "\n")
+} else if (exists("fy") && !is.null(fy) && nrow(fy) > 0) {
+  cat("Firm-year sample (LOW_MEMORY_MODE):", format(nrow(fy), big.mark=","), "\n")
+  cat("  Treated firm-years:", format(sum(fy$is_treated == 1), big.mark=","), "\n")
+  cat("  Control firm-years:", format(sum(fy$is_treated == 0), big.mark=","), "\n")
+}
+
+# Warning if any pre-period cell is tiny
+if (exists("es_df") && !is.null(es_df) && nrow(es_df) > 0) {
+  rel_time_table <- table(es_df[is_treated == 1, rel_time])
+  min_preperiod <- min(rel_time_table[names(rel_time_table) %in% c("-3", "-2", "-1")])
+  if (!is.na(min_preperiod) && min_preperiod < 100) {
+    cat("\n⚠️  WARNING: Some pre-period cells have very few observations.\n")
+    cat("   This may cause unstable pre-trend estimates.\n")
+    cat("   Consider relaxing filters or using firm-year level analysis.\n")
+  }
+} else if (exists("fy") && !is.null(fy) && "event_year_sa" %in% names(fy)) {
+  # LOW_MEMORY_MODE: Check fy instead
+  fy_temp <- copy(fy)
+  fy_temp[, rel_time_diag := year - event_year_sa]
+  rel_time_table <- table(fy_temp[is_treated == 1, rel_time_diag], useNA = "ifany")
+  if (length(rel_time_table) > 0) {
+    min_preperiod <- min(rel_time_table[names(rel_time_table) %in% c("-3", "-2", "-1")], na.rm = TRUE)
+    if (!is.na(min_preperiod) && min_preperiod < 50) {
+      cat("\n⚠️  WARNING: Some pre-period cells have very few firm-years.\n")
+      cat("   This may cause unstable pre-trend estimates.\n")
+    }
+  }
+  rm(fy_temp)
+}
+```
+
+# Robustness: Burn-in Analysis (Left-Censoring)
+
+## Motivation
+
+The panel starts in 1975, but our mentor identification requires 3 years of firm history. This means:
+
+- **First mechanically possible event year:** 1978 (1975 + 3 years)
+- Events in 1976-1977 are **mechanically impossible** under our definition
+- Events in 1978 may still be **noisy** (minimal pre-treatment history)
+
+This section tests robustness to **burn-in periods** that drop/neutralize early event years to address left-censoring concerns.
+
+## Burn-in Specifications
+
+We test three specifications:
+
+1. **Baseline (no burn-in):** All events included (current main specification)
+2. **Burn-in ≤1977:** Drop events in 1976-1977 (mechanically impossible years)
+3. **Burn-in ≤1978:** Drop events in 1976-1978 (conservative, ensures minimal history)
+
+**Implementation:** Events in burn-in years are recoded as `never_treated` (the sentinel value), effectively moving them to the control group.
+
+**Objective:** Check if results are stable across burn-in choices. If ATT and pre-trends are similar, this validates that early-panel noise is not driving the results.
+
+```{r burnin-robustness, message=FALSE, warning=FALSE}
+# Burn-in robustness: sensitivity to left-censoring
+
+# Burn-in robustness analysis
+
+if (!exists("fy") || is.null(fy) || nrow(fy) == 0) {
+  cat("fy not available. Skipping burn-in robustness.\n")
+  cat("Run main estimation first to create fy object.\n")
+} else {
+
+  # Panel diagnostic: structure and first event years
+  cat("\n--- PANEL DIAGNOSTIC (for burn-in calibration) ---\n")
+
+  never_treated_diag <- max(fy$event_year_sa, na.rm = TRUE)
+  panel_start <- min(fy$year, na.rm = TRUE)
+  panel_end <- max(fy$year, na.rm = TRUE)
+
+  treated_events <- fy[event_year_sa != never_treated_diag, event_year_sa]
+  min_event <- min(treated_events, na.rm = TRUE)
+
+  cat(sprintf("Panel period: %d - %d\n", panel_start, panel_end))
+  cat(sprintf("Minimum event_year_sa (treated): %d\n", min_event))
+  cat(sprintf("First mechanically possible event (panel_start + 3): %d\n", panel_start + 3))
+
+  cat("\nFirst 15 unique event years (sorted):\n")
+  first_events <- head(sort(unique(treated_events)), 15)
+  print(first_events)
+
+  # Count firms by early event years
+  early_years <- panel_start:(panel_start + 5)
+  cat("\nFirms by early event years:\n")
+  for (yr in early_years) {
+    n_firms <- uniqueN(fy[event_year_sa == yr, firm_id])
+    if (n_firms > 0) {
+      cat(sprintf("  %d: %s firms\n", yr, format(n_firms, big.mark=",")))
+    }
+  }
+
+  # Recommended burn-in threshold
+  burn_mech <- panel_start + 2L  # First possible is panel_start + 3
+  cat(sprintf("\nRecommended mechanical burn-in: ≤%d (excludes years before %d)\n",
+              burn_mech, panel_start + 3))
+  cat("---\n\n")
+
+  # Helper: apply burn-in and count neutralized firms
+  apply_burnin <- function(fy_in, burn_end) {
+    fy2 <- copy(fy_in)
+    never_treated <- max(fy2$event_year_sa, na.rm = TRUE)
+
+    # Count unique FIRMS being neutralized
+    n_neutralized_firms <- uniqueN(
+      fy2[event_year_sa <= burn_end & event_year_sa != never_treated, firm_id]
+    )
+
+    # Recode events ≤ burn_end to never_treated
+    fy2[event_year_sa <= burn_end & event_year_sa != never_treated,
+        event_year_sa := never_treated]
+
+    # Recompute is_treated after neutralization
+    fy2[, is_treated := as.integer(event_year_sa != never_treated)]
+
+    list(data = fy2, n_neutralized_firms = n_neutralized_firms)
+  }
+
+  # Estimation function: use substitute() so fixest stores a data symbol
+  estimate_burnin <- function(fy_data, label, obj_name) {
+    cat(sprintf("\n%s\n", label))
+
+    fixest::setFixest_nthreads(1)
+
+    tryCatch({
+      # 1) Store data with stable name in global env
+      assign(obj_name, fy_data, envir = .GlobalEnv)
+
+      # 2) Formula
+      fml <- mean_lwage ~ sunab(event_year_sa, year, ref.p = -1,
+                               bin.rel = list("<=-3" = -3, ">=3" = 3:4)) | firm_id + year
+
+      # 3) Build call with data as SYMBOL (not get())
+      call <- substitute(
+        feols(FML, data = DATA, vcov = ~firm_id, weights = ~n_workers,
+              lean = TRUE, mem.clean = TRUE),
+        list(FML = fml, DATA = as.name(obj_name))
+      )
+
+      # 4) Evaluate in GlobalEnv (where DATA exists)
+      m <- eval(call, envir = .GlobalEnv)
+
+      # 5) Aggregate (now works because model call has "data = fy_tmp")
+      agg_period <- aggregate(m, "(year)::(<=-3|>=3|-?[[:digit:]]+)")
+      agg_att <- aggregate(m, "att")
+
+      # 6) Pre-trends test
+      pre_rows <- intersect(rownames(agg_period), c("year::<=-3", "year::-2"))
+      pre_pval <- NA_real_
+
+      if (length(pre_rows) > 0) {
+        b  <- agg_period[pre_rows, "Estimate"]
+        se <- agg_period[pre_rows, "Std. Error"]
+        stat <- sum((b/se)^2)
+        pre_pval <- pchisq(stat, df = length(pre_rows), lower.tail = FALSE)
+      }
+
+      # 7) Extract ATT
+      att    <- as.numeric(agg_att["ATT", "Estimate"])
+      att_se <- as.numeric(agg_att["ATT", "Std. Error"])
+
+      # 8) Cleanup (only after aggregate is done)
+      if (exists("m")) rm(m)
+      if (exists(obj_name, envir = .GlobalEnv)) {
+        rm(list = obj_name, envir = .GlobalEnv)
+      }
+      gc()
+
+      list(att = att, att_se = att_se, pre_pval = pre_pval, success = TRUE)
+
+    }, error = function(e) {
+      cat("  ERROR:", conditionMessage(e), "\n")
+      if (exists("m")) rm(m)
+      if (exists(obj_name, envir = .GlobalEnv)) {
+        rm(list = obj_name, envir = .GlobalEnv)
+      }
+      list(success = FALSE, error = conditionMessage(e))
+    })
+  }
+
+  # Estimate sequentially to save memory
+  cat("\nEstimating burn-in specifications...\n")
+
+  never_treated <- max(fy$event_year_sa, na.rm = TRUE)
+  n_treated_baseline <- uniqueN(fy[event_year_sa != never_treated, firm_id])
+  cat(sprintf("Baseline treated firms: %s\n", format(n_treated_baseline, big.mark=",")))
+
+  tic("Burn-in robustness...")
+
+  # Baseline (no burn-in)
+  m_b0 <- estimate_burnin(fy, "Baseline (no burn-in)", "fy_b0_tmp")
+
+  # Burn-in ≤1977
+  fy_b77 <- apply_burnin(fy, 1977)
+  n_treated_b77 <- uniqueN(fy_b77$data[event_year_sa != never_treated, firm_id])
+  cat(sprintf("  Treated firms: %s (neutralized: %s)\n",
+              format(n_treated_b77, big.mark=","),
+              format(fy_b77$n_neutralized_firms, big.mark=",")))
+  m_b77 <- estimate_burnin(fy_b77$data, "Burn-in ≤1977", "fy_b77_tmp")
+  rm(fy_b77); gc()
+
+  # Burn-in ≤1978
+  fy_b78 <- apply_burnin(fy, 1978)
+  n_treated_b78 <- uniqueN(fy_b78$data[event_year_sa != never_treated, firm_id])
+  cat(sprintf("  Treated firms: %s (neutralized: %s)\n",
+              format(n_treated_b78, big.mark=","),
+              format(fy_b78$n_neutralized_firms, big.mark=",")))
+  m_b78 <- estimate_burnin(fy_b78$data, "Burn-in ≤1978", "fy_b78_tmp")
+  rm(fy_b78); gc()
+
+  toc()
+
+  # Comparison table
+  cat("\n")
+  cat("╔══════════════════════════════════════════════════════════════════════╗\n")
+  cat("║                    BURN-IN COMPARISON: ATT                           ║\n")
+  cat("╠══════════════════════════════════════════════════════════════════════╣\n")
+
+  comparison_table <- data.table(
+    Specification = c("Baseline (no burn-in)", "Burn-in ≤1977", "Burn-in ≤1978"),
+    ATT = c(
+      if (m_b0$success) sprintf("%.4f", m_b0$att) else "FAILED",
+      if (m_b77$success) sprintf("%.4f", m_b77$att) else "FAILED",
+      if (m_b78$success) sprintf("%.4f", m_b78$att) else "FAILED"
+    ),
+    SE = c(
+      if (m_b0$success) sprintf("%.4f", m_b0$att_se) else "",
+      if (m_b77$success) sprintf("%.4f", m_b77$att_se) else "",
+      if (m_b78$success) sprintf("%.4f", m_b78$att_se) else ""
+    ),
+    `Pre-trend p` = c(
+      if (m_b0$success && !is.na(m_b0$pre_pval)) sprintf("%.4f", m_b0$pre_pval) else "N/A",
+      if (m_b77$success && !is.na(m_b77$pre_pval)) sprintf("%.4f", m_b77$pre_pval) else "N/A",
+      if (m_b78$success && !is.na(m_b78$pre_pval)) sprintf("%.4f", m_b78$pre_pval) else "N/A"
+    )
+  )
+
+  # Print table safely (avoid gsub encoding errors)
+  tryCatch({
+    print(comparison_table)
+  }, error = function(e) {
+    # Fallback: print as CSV-like format if data.table print fails
+    cat("Specification,ATT,SE,Pre-trend p\n")
+    for (i in 1:nrow(comparison_table)) {
+      cat(sprintf("%s,%s,%s,%s\n",
+                  comparison_table$Specification[i],
+                  comparison_table$ATT[i],
+                  comparison_table$SE[i],
+                  comparison_table$`Pre-trend p`[i]))
+    }
+  })
+  cat("╚══════════════════════════════════════════════════════════════════════╝\n\n")
+
+  # Interpretation
+  if (all(c(m_b0$success, m_b77$success, m_b78$success))) {
+    cat("ATT Stability:\n")
+
+    delta_77 <- m_b77$att - m_b0$att
+    delta_78 <- m_b78$att - m_b0$att
+    pct_77 <- 100 * delta_77 / m_b0$att
+    pct_78 <- 100 * delta_78 / m_b0$att
+
+    cat(sprintf("  Baseline → Burn-in ≤1977: Δ = %+.4f (%+.1f%%)\n", delta_77, pct_77))
+    cat(sprintf("  Baseline → Burn-in ≤1978: Δ = %+.4f (%+.1f%%)\n\n", delta_78, pct_78))
+
+    # Stability thresholds
+    stable_77 <- abs(pct_77) < 10
+    stable_78 <- abs(pct_78) < 10
+
+    cat("Stability Assessment:\n")
+    if (stable_77 && stable_78) {
+      cat("  Result: STABLE (both < 10% change)\n")
+      cat("  → Early-panel events do not drive main results\n")
+      cat("  → Baseline specification is defensible\n\n")
+    } else if (!stable_77 && !stable_78) {
+      cat("  Result: SENSITIVE (both > 10% change)\n")
+      cat("  → Early-panel events influence results\n")
+      cat("  → Use burn-in ≤1978 as main specification\n\n")
+    } else {
+      cat(sprintf("  Result: PARTIAL (≤1977: %.1f%%, ≤1978: %.1f%%)\n", abs(pct_77), abs(pct_78)))
+      cat("  → Check panel diagnostic above\n")
+      cat("  → If events exist before panel_start+3, burn-in is justified\n\n")
+    }
+
+    # Pre-trend comparison
+    if (!is.na(m_b0$pre_pval) && !is.na(m_b78$pre_pval)) {
+      cat("Pre-trends:\n")
+      if (m_b0$pre_pval < 0.10 && m_b78$pre_pval > 0.10) {
+        cat(sprintf("  Baseline p=%.4f → Burn-in ≤1978 p=%.4f (crosses 0.10)\n",
+                    m_b0$pre_pval, m_b78$pre_pval))
+        cat("  → Burn-in ≤1978 eliminates pre-trends\n")
+        cat("  → Early-panel contamination likely affected identification\n\n")
+      } else if (m_b0$pre_pval > 0.10 && m_b78$pre_pval > 0.10) {
+        cat(sprintf("  Both p > 0.10 (baseline=%.4f, burn-in=%.4f)\n",
+                    m_b0$pre_pval, m_b78$pre_pval))
+        cat("  → No evidence of pre-trends in either specification\n\n")
+      } else if (m_b0$pre_pval > 0.10 && m_b78$pre_pval < 0.10) {
+        cat(sprintf("  Baseline p=%.4f → Burn-in ≤1978 p=%.4f\n",
+                    m_b0$pre_pval, m_b78$pre_pval))
+        cat("  → Pre-trends emerge with burn-in (unusual)\n\n")
+      } else {
+        cat(sprintf("  Both p < 0.10 (baseline=%.4f, burn-in=%.4f)\n",
+                    m_b0$pre_pval, m_b78$pre_pval))
+        cat("  → Pre-trends persist with burn-in\n\n")
+      }
+    }
+
+  } else {
+    cat("Some models failed. Check data and specification.\n\n")
+  }
+
+  cat("Recommendation based on diagnostics above:\n")
+  cat("  1. Check if events exist ≤ (panel_start + 2)\n")
+  cat("     → If yes: burn-in is mechanically necessary\n")
+  cat("  2. If ATT stable (< 10% change): baseline is defensible\n")
+  cat("  3. Main text: burn-in ≤ (panel_start + 2) OR baseline if stable\n")
+  cat("  4. Robustness: burn-in ≤ (panel_start + 3) for conservative check\n\n")
+
+  # Save results
+  burnin_results <- list(
+    n_treated_baseline = n_treated_baseline,
+    baseline = if (m_b0$success) list(
+      att = m_b0$att,
+      att_se = m_b0$att_se,
+      pre_pval = m_b0$pre_pval
+    ) else NULL,
+
+    burnin_1977 = if (m_b77$success) list(
+      att = m_b77$att,
+      att_se = m_b77$att_se,
+      pre_pval = m_b77$pre_pval,
+      n_treated = n_treated_b77
+    ) else NULL,
+
+    burnin_1978 = if (m_b78$success) list(
+      att = m_b78$att,
+      att_se = m_b78$att_se,
+      pre_pval = m_b78$pre_pval,
+      n_treated = n_treated_b78
+    ) else NULL,
+
+    comparison_table = comparison_table
+  )
+
+  saveRDS(burnin_results, file = paste0(OUTPUT_PATH, "burnin_robustness_results.rds"))
+  cat("Burn-in results saved to:", paste0(OUTPUT_PATH, "burnin_robustness_results.rds"), "\n")
+
+  # Note: Models are not saved to conserve memory (only aggregated results saved)
+  # If you need full models, re-estimate with lean=FALSE and save separately
+
+  cat("\n")
+  cat("╔══════════════════════════════════════════════════════════════════════╗\n")
+  cat("╚══════════════════════════════════════════════════════════════════════╝\n\n")
+
+  # Cleanup
+  rm(m_b0, m_b77, m_b78, n_treated_baseline, n_treated_b77, n_treated_b78,
+     never_treated, comparison_table, burnin_results)
+  gc()
+}
+```
+
+```{r export-all-results, include=FALSE, message=FALSE, warning=FALSE}
+# Export all: final check that key results are saved
+
+# Key results summary (numbers for paper text)
+key_results <- data.frame(
+  metric = character(),
+  value = numeric(),
+  stringsAsFactors = FALSE
+)
+
+# Main ATT (if fy_model exists or can be loaded from RDS)
+if (exists("agg_att_fy") && !is.null(agg_att_fy)) {
+  key_results <- rbind(key_results, data.frame(
+    metric = "ATT_main",
+    value = as.numeric(agg_att_fy["ATT","Estimate"])
+  ))
+} else {
+  fy_model_path <- paste0(OUTPUT_PATH, "fy_model_pooled.rds")
+  if (file.exists(fy_model_path)) {
+    cat("[EXPORT] Loading fy_model from RDS for key results...\n")
+    fy_model_temp <- readRDS(fy_model_path)
+    agg_temp <- aggregate(fy_model_temp, "att")
+    key_results <- rbind(key_results, data.frame(
+      metric = "ATT_main",
+      value = as.numeric(agg_temp["ATT","Estimate"])
+    ))
+    rm(fy_model_temp, agg_temp)
+  }
+}
+
+# Heterogeneity (if exists)
+if (exists("att_high") && exists("att_low") && exists("diff_hl") && exists("p_diff")) {
+  key_results <- rbind(key_results, data.frame(
+    metric = c("ATT_high", "ATT_low", "Diff_high_low", "p_high_low"),
+    value = c(att_high, att_low, diff_hl, p_diff)
+  ))
+}
+
+# Any-link (if exists)
+if (exists("agg_any") && !is.null(agg_any)) {
+  key_results <- rbind(key_results, data.frame(
+    metric = "ATT_anylink",
+    value = as.numeric(agg_any["ATT","Estimate"])
+  ))
+}
+
+# Firm-year robustness (if exists)
+if (exists("agg_fy_att") && !is.null(agg_fy_att)) {
+  key_results <- rbind(key_results, data.frame(
+    metric = "ATT_firmyear_robust",
+    value = as.numeric(agg_fy_att["ATT","Estimate"])
+  ))
+}
+
+# Burn-in (if saved)
+burnin_path <- file.path(OUTPUT_PATH, "burnin_robustness_results.rds")
+if (file.exists(burnin_path)) {
+  burnin_results <- readRDS(burnin_path)
+  if (!is.null(burnin_results$baseline)) {
+    key_results <- rbind(key_results, data.frame(
+      metric = c("ATT_baseline", "ATT_burnin1978"),
+      value = c(burnin_results$baseline$att, burnin_results$burnin_1978$att)
+    ))
+  }
+}
+
+# Save key results
+if (nrow(key_results) > 0) {
+  save_csv(key_results, "key_results.csv")
+  saveRDS(key_results, file.path(paths$rds, "key_results.rds"))
+  cat("[EXPORT] Saved key_results.csv/.rds with", nrow(key_results), "metrics\n")
+  print(key_results)
+} else {
+  cat("[EXPORT] WARNING: No key results found to save\n")
+}
+
+```
+
+```{r save-results, message=FALSE, warning=FALSE}
+# NOTE: df is intentionally deleted earlier (line ~2072) for memory hygiene.
+# Firm-level sector information is saved separately in firm_sector_mapping.rds.
+# Main analysis datasets (fy, es_df) are saved below.
+
+
+# Save event study sample for further analysis
+if (exists("es_df") && !is.null(es_df) && nrow(es_df) > 0) {
+  saveRDS(es_df, file = paste0(OUTPUT_PATH, "event_study_sample.rds"))
+  cat("Event study sample saved to", paste0(OUTPUT_PATH, "event_study_sample.rds"), "\n")
+} else if (exists("es_df")) {
+  cat("Note: es_df exists but is NULL or empty (LOW_MEMORY_MODE). Not saved.\n")
+}
+
+# Save firm-year sample (always available)
+if (exists("fy") && !is.null(fy) && nrow(fy) > 0) {
+  saveRDS(fy, file = paste0(OUTPUT_PATH, "firm_year_sample.rds"))
+  cat("Firm-year sample saved to", paste0(OUTPUT_PATH, "firm_year_sample.rds"), "\n")
+}
+```
